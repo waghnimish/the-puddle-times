@@ -1,0 +1,443 @@
+"""
+build_video.py — The Puddle Times
+Stage 3b: Final Vertical Video Assembly (E1-C Design System)
+
+Assembles:
+  - Dynamic-dated Start Banner (2A) using cached Escher ripple frames + intro_audio.wav
+  - 5 Story segments inside the locked 984x920 E1-C editorial frame with multi-image
+    slideshows, Ken Burns motion inside the window, chunked subtitles, and progress bar
+  - 4 Switchovers (3A puddle ripple pulse + switchover_jaltarang.wav) strictly between stories
+  - Dynamic Closing Climate Vitals Banner (4B Hybrid) + cached outro_audio.wav
+
+Usage:
+    uv run python build_video.py
+"""
+
+import json
+import logging
+import re
+import subprocess
+import sys
+import tempfile
+from datetime import datetime
+from pathlib import Path
+
+import requests
+from PIL import Image
+
+from design_system import (
+    FPS,
+    INNER_H,
+    INNER_W,
+    INNER_X,
+    INNER_Y,
+    compose_closing_vitals_frame,
+    compose_start_banner_frame,
+    compose_story_frame,
+    fit_media_to_locked_frame,
+)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s  %(levelname)-8s %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger(__name__)
+
+AUDIO_DIR = Path("assets/audio")
+IMAGE_DIR = Path("assets/images")
+BRANDING_DIR = Path("assets/branding")
+OUTPUT_DIR = Path("output")
+META_FILE = Path("script_meta.json")
+SCRIPT_FILE = Path("script.md")
+SHORTLIST_FILE = Path("shortlist.json")
+ESCHER_PATH = IMAGE_DIR / "puddle_motif.png"
+
+OUTRO_CTA_TEXT = "Like, share, and follow The Puddle Times for your daily climate digest."
+
+
+def get_audio_duration(file_path: Path) -> float:
+    cmd = [
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", str(file_path),
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        return float(res.stdout.strip())
+    except Exception as e:
+        logger.error(f"Failed to probe {file_path}: {e}")
+        return 0.0
+
+
+def download_valid_image(url: str, dest_path: Path) -> bool:
+    """Download an image URL and verify it is usable (>= 300x200)."""
+    try:
+        resp = requests.get(url, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
+        resp.raise_for_status()
+        dest_path.write_bytes(resp.content)
+        with Image.open(dest_path) as im:
+            w, h = im.size
+            if w < 300 or h < 200:
+                logger.info(f"  Skipping tiny image ({w}x{h}): {url[:60]}")
+                return False
+        return True
+    except Exception as e:
+        logger.warning(f"  Failed to download {url[:60]}: {e}")
+        return False
+
+
+def split_subtitle_chunks(text: str, words_per_chunk: int = 11) -> list[str]:
+    """Split a voiceover paragraph into crisp, readable 2-line subtitle chunks."""
+    words = text.split()
+    if not words:
+        return [""]
+    chunks = []
+    cur = []
+    for w in words:
+        cur.append(w)
+        # Prefer natural sentence/clause breaks when chunk is near target size
+        is_break = w.endswith((".", "!", "?", ";", ",")) and len(cur) >= 6
+        if len(cur) >= words_per_chunk or is_break:
+            chunks.append(" ".join(cur))
+            cur = []
+    if cur:
+        if chunks and len(cur) <= 3:
+            chunks[-1] = chunks[-1] + " " + " ".join(cur)
+        else:
+            chunks.append(" ".join(cur))
+    return chunks
+
+
+def parse_gate2_vitals_overrides(script_path: Path, meta: dict) -> dict:
+    """Allow manual Gate 2 edits in script.md to override Closing Climate Vitals fields."""
+    vitals = dict(meta.get("key_stat", {}))
+    if not script_path.exists():
+        return vitals
+    content = script_path.read_text(encoding="utf-8")
+    m_num = re.search(r"-\s*\*\*Stat:\*\*\s*(.+)", content)
+    m_desc = re.search(r"-\s*\*\*Description:\*\*\s*(.+)", content)
+    m_src = re.search(r"-\s*\*\*Source:\*\*\s*(.+)", content)
+    if m_num:
+        vitals["number"] = m_num.group(1).strip()
+    if m_desc:
+        vitals["description"] = m_desc.group(1).strip()
+    if m_src:
+        vitals["source"] = m_src.group(1).strip()
+    return vitals
+
+
+def encode_frames_with_audio(frames_dir: Path, audio_path: Path, duration: float, out_mp4: Path):
+    """Encode numbered frames + audio into uniform 1080x1920 25fps H.264/AAC MP4."""
+    cmd = [
+        "ffmpeg", "-y",
+        "-framerate", str(FPS),
+        "-i", str(frames_dir / "frame_%05d.jpg"),
+        "-i", str(audio_path),
+        "-af", "aresample=44100,aformat=channel_layouts=stereo",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k",
+        "-t", f"{duration:.3f}",
+        str(out_mp4),
+    ]
+    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+
+
+def render_dynamic_intro(out_mp4: Path) -> float:
+    intro_audio = BRANDING_DIR / "intro_audio.wav"
+    ripple_mats = sorted((BRANDING_DIR / "ripple_cycle").glob("ripple_*.png"))
+    if not intro_audio.exists() or not ripple_mats:
+        logger.error("Cached branding intro assets missing. Run build_branding.py first.")
+        sys.exit(1)
+
+    duration = get_audio_duration(intro_audio)
+    total_frames = max(1, int(round(duration * FPS)))
+    date_label = datetime.now().strftime("%A · %d %b %Y")
+    escher_art = Image.open(ESCHER_PATH).convert("RGB")
+    base_banner = compose_start_banner_frame(escher_art, date_label, phase=0.0)
+
+    cached_frames = []
+    for r_path in ripple_mats:
+        fr = base_banner.copy()
+        fr.paste(Image.open(r_path), (INNER_X, INNER_Y))
+        cached_frames.append(fr)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        for idx in range(total_frames):
+            cached_frames[idx % len(cached_frames)].save(tmp_dir / f"frame_{idx:05d}.jpg", quality=90)
+        encode_frames_with_audio(tmp_dir, intro_audio, duration, out_mp4)
+    return duration
+
+
+def render_story_switchover(
+    incoming_idx: int,
+    total_stories: int,
+    incoming_source: str,
+    incoming_headline: str,
+    progress_frac: float,
+    out_mp4: Path,
+) -> float:
+    """Render 0.56s 3A Escher puddle ripple pulse + switchover_jaltarang.wav ticking to next story."""
+    jaltarang_wav = BRANDING_DIR / "switchover_jaltarang.wav"
+    switch_mats = sorted((BRANDING_DIR / "switchover_frames").glob("switch_*.png"))
+    if not jaltarang_wav.exists() or not switch_mats:
+        logger.error("Cached switchover assets missing. Run build_branding.py first.")
+        sys.exit(1)
+
+    duration = len(switch_mats) / FPS
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        for idx, sw_path in enumerate(switch_mats):
+            frame = compose_story_frame(
+                Image.open(sw_path),
+                story_idx=incoming_idx,
+                total_stories=total_stories,
+                source_name=incoming_source,
+                headline=incoming_headline,
+                subtitle="",
+                progress_frac=progress_frac,
+            )
+            frame.save(tmp_dir / f"frame_{idx:05d}.jpg", quality=90)
+
+        cmd = [
+            "ffmpeg", "-y", "-framerate", str(FPS),
+            "-i", str(tmp_dir / "frame_%05d.jpg"),
+            "-i", str(jaltarang_wav),
+            "-af", f"aresample=44100,aformat=channel_layouts=stereo,afade=t=out:st={duration-0.12:.2f}:d=0.12",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k",
+            "-t", f"{duration:.3f}",
+            str(out_mp4),
+        ]
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    return duration
+
+
+def render_story_segment(
+    story_idx: int,
+    total_stories: int,
+    source_name: str,
+    headline: str,
+    vo_text: str,
+    image_paths: list[Path],
+    audio_path: Path,
+    base_progress: float,
+    span_progress: float,
+    out_mp4: Path,
+) -> float:
+    """Render one story byte with multi-image cuts, inner Ken Burns zoom, and timed subtitle chunks."""
+    duration = get_audio_duration(audio_path)
+    if duration <= 0:
+        duration = 18.0
+    total_frames = max(1, int(round(duration * FPS)))
+
+    fitted_media = [fit_media_to_locked_frame(Image.open(p)) for p in image_paths]
+    if not fitted_media:
+        fitted_media = [fit_media_to_locked_frame(Image.open(ESCHER_PATH))]
+
+    chunks = split_subtitle_chunks(vo_text)
+    chunk_weights = [max(1, len(c.split())) for c in chunks]
+    total_words = sum(chunk_weights)
+    chunk_boundaries = []
+    acc = 0
+    for w in chunk_weights:
+        acc += w
+        chunk_boundaries.append(acc / total_words)
+
+    n_imgs = len(fitted_media)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        for f_idx in range(total_frames):
+            t_frac = f_idx / max(1, total_frames - 1)
+
+            # Active slideshow image
+            img_slot = min(n_imgs - 1, int(t_frac * n_imgs))
+            local_start = img_slot / n_imgs
+            local_frac = (t_frac - local_start) * n_imgs
+            base_media = fitted_media[img_slot]
+
+            # Subtle inner Ken Burns zoom (1.00 -> 1.06) inside locked 956x892 window
+            scale = 1.0 + 0.06 * local_frac
+            zw, zh = int(INNER_W * scale), int(INNER_H * scale)
+            zoomed = base_media.resize((zw, zh), Image.Resampling.BILINEAR)
+            crop_x = (zw - INNER_W) // 2
+            crop_y = (zh - INNER_H) // 2
+            window_img = zoomed.crop((crop_x, crop_y, crop_x + INNER_W, crop_y + INNER_H))
+
+            # Active subtitle chunk
+            chunk_idx = 0
+            for c_i, b in enumerate(chunk_boundaries):
+                if t_frac <= b:
+                    chunk_idx = c_i
+                    break
+            else:
+                chunk_idx = len(chunks) - 1
+
+            frame = compose_story_frame(
+                window_img,
+                story_idx=story_idx,
+                total_stories=total_stories,
+                source_name=source_name,
+                headline=headline,
+                subtitle=chunks[chunk_idx],
+                progress_frac=base_progress + span_progress * t_frac,
+            )
+            frame.save(tmp_dir / f"frame_{f_idx:05d}.jpg", quality=90)
+
+        encode_frames_with_audio(tmp_dir, audio_path, duration, out_mp4)
+    return duration
+
+
+def render_dynamic_outro(vitals: dict, baselines: dict, out_mp4: Path) -> float:
+    outro_audio = BRANDING_DIR / "outro_audio.wav"
+    if not outro_audio.exists():
+        logger.error("Cached outro_audio.wav missing. Run build_branding.py first.")
+        sys.exit(1)
+
+    duration = get_audio_duration(outro_audio)
+    total_frames = max(1, int(round(duration * FPS)))
+    cta_start_frame = int(2.6 * FPS)
+
+    common_kwargs = dict(
+        key_stat_num=vitals.get("number", "426.8 ppm"),
+        key_stat_desc=vitals.get("description", "Atmospheric carbon dioxide reaches a new seasonal baseline."),
+        key_stat_source=vitals.get("source", "NOAA / COPERNICUS"),
+        co2_ppm=baselines.get("co2_ppm", "426.8"),
+        warming_c=baselines.get("warming_c", "+1.48"),
+    )
+    frame_no_sub = compose_closing_vitals_frame(**common_kwargs, subtitle="")
+    frame_with_sub = compose_closing_vitals_frame(**common_kwargs, subtitle=OUTRO_CTA_TEXT)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        for idx in range(total_frames):
+            im = frame_no_sub if idx < cta_start_frame else frame_with_sub
+            im.save(tmp_dir / f"frame_{idx:05d}.jpg", quality=90)
+        encode_frames_with_audio(tmp_dir, outro_audio, duration, out_mp4)
+    return duration
+
+
+def build_final_video():
+    manifest_path = AUDIO_DIR / "audio_manifest.json"
+    if not manifest_path.exists():
+        logger.error("audio_manifest.json not found. Run generate_audio.py first.")
+        sys.exit(1)
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    meta = json.loads(META_FILE.read_text(encoding="utf-8")) if META_FILE.exists() else {}
+    shortlist = json.loads(SHORTLIST_FILE.read_text(encoding="utf-8")) if SHORTLIST_FILE.exists() else []
+
+    vitals = parse_gate2_vitals_overrides(SCRIPT_FILE, meta)
+    baselines = meta.get("baselines", {"co2_ppm": "426.8", "warming_c": "+1.48"})
+    meta_stories = meta.get("stories", [])
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    clips: list[Path] = []
+    downloaded_temps: list[Path] = []
+    total_duration = 0.0
+
+    # 1. Start Banner (2A)
+    intro_clip = OUTPUT_DIR / "temp_00_intro.mp4"
+    logger.info("🎬 Rendering Start Banner (2A)...")
+    total_duration += render_dynamic_intro(intro_clip)
+    clips.append(intro_clip)
+
+    # 2. Five Stories + 4 Switchovers strictly between stories
+    total_stories = len(manifest)
+    for idx, seg in enumerate(manifest):
+        s_num = idx + 1
+        meta_s = meta_stories[idx] if idx < len(meta_stories) else {}
+        short_s = shortlist[idx] if idx < len(shortlist) else {}
+
+        source_name = meta_s.get("source_name") or short_s.get("source_name") or "CLIMATE NEWS"
+        headline = seg.get("headline") or meta_s.get("headline") or short_s.get("title") or f"Story {s_num}"
+        audio_file = Path(seg["audio_file"])
+
+        # Switchover 3A before stories 2..5
+        if idx > 0:
+            sw_clip = OUTPUT_DIR / f"temp_sw_{s_num:02d}.mp4"
+            logger.info(f"💧 Rendering 3A Switchover → Story {s_num}...")
+            total_duration += render_story_switchover(
+                incoming_idx=s_num,
+                total_stories=total_stories,
+                incoming_source=source_name,
+                incoming_headline=headline,
+                progress_frac=0.05 + 0.85 * (idx / total_stories),
+                out_mp4=sw_clip,
+            )
+            clips.append(sw_clip)
+
+        # Gather up to 3 valid images for this story
+        urls = list(meta_s.get("image_urls") or short_s.get("image_urls") or [])
+        if not urls and short_s.get("image_url"):
+            urls = [short_s["image_url"]]
+
+        story_img_paths: list[Path] = []
+        for u_idx, url in enumerate(urls):
+            if len(story_img_paths) >= 3:
+                break
+            dest = OUTPUT_DIR / f"temp_dl_{s_num:02d}_{u_idx}.jpg"
+            if download_valid_image(url, dest):
+                story_img_paths.append(dest)
+                downloaded_temps.append(dest)
+
+        if not story_img_paths:
+            # Fallback to local puddle_motif.png
+            story_img_paths = [ESCHER_PATH]
+
+        story_clip = OUTPUT_DIR / f"temp_story_{s_num:02d}.mp4"
+        logger.info(f"📰 Rendering Story {s_num}/{total_stories} ({len(story_img_paths)} visual(s)): {headline[:45]}...")
+        total_duration += render_story_segment(
+            story_idx=s_num,
+            total_stories=total_stories,
+            source_name=source_name,
+            headline=headline,
+            vo_text=seg["vo_text"],
+            image_paths=story_img_paths,
+            audio_path=audio_file,
+            base_progress=0.05 + 0.85 * (idx / total_stories),
+            span_progress=0.85 / total_stories,
+            out_mp4=story_clip,
+        )
+        clips.append(story_clip)
+
+    # 3. Closing Climate Vitals Banner (4B Hybrid)
+    outro_clip = OUTPUT_DIR / "temp_99_outro.mp4"
+    logger.info("📊 Rendering Closing Climate Vitals Banner (4B)...")
+    total_duration += render_dynamic_outro(vitals, baselines, outro_clip)
+    clips.append(outro_clip)
+
+    # 4. Concatenate all segments
+    concat_list = OUTPUT_DIR / "concat_list.txt"
+    concat_list.write_text("\n".join(f"file '{c.name}'" for c in clips), encoding="utf-8")
+    final_output = OUTPUT_DIR / "daily_digest.mp4"
+
+    concat_cmd = [
+        "ffmpeg", "-y", "-f", "concat", "-safe", "0",
+        "-i", str(concat_list),
+        "-c", "copy",
+        str(final_output),
+    ]
+    logger.info("🎬 Stitching final vertical video...")
+    subprocess.run(concat_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+
+    # Cleanup temp files
+    for c in clips:
+        c.unlink(missing_ok=True)
+    for d in downloaded_temps:
+        d.unlink(missing_ok=True)
+    concat_list.unlink(missing_ok=True)
+
+    final_dur = get_audio_duration(final_output)
+    logger.info(f"🎉 Final video assembled: {final_output} ({final_dur:.2f}s)")
+    if final_dur > 120.0:
+        logger.warning(f"⚠️ Video duration ({final_dur:.2f}s) exceeds 120s! Trim script.md VO word count slightly.")
+
+    print("\n" + "=" * 60)
+    print(f"🎬 Daily digest assembled : {final_output.resolve()}")
+    print(f"⏱️  Total Duration        : {final_dur:.2f}s / 120.0s limit")
+    print("=" * 60 + "\n")
+
+
+if __name__ == "__main__":
+    build_final_video()

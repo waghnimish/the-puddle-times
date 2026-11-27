@@ -1,0 +1,36 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments & secrets
+.venv/
+.env
+
+# OS & logs
+.DS_Store
+*.log
+
+# Daily pipeline run outputs & temp media
+output/
+candidates.json
+shortlist.json
+script.md
+script_meta.json
+audio_manifest.json
+assets/audio/
+assets/images/0*_*.jpg
+assets/images/0*_*.png
+assets/images/story_*
+test_mac.wav
+test_tts.mp3
+test_tts.wav
+
+# Regenerable branding frame caches & cloud-hosted branding media (Cloudflare R2)
+assets/branding/ripple_cycle/
+assets/branding/switchover_frames/
+assets/branding/*.wav
+assets/branding/*.mp4

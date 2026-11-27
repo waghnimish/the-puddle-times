@@ -1,0 +1,16 @@
+[project]
+name = "the-puddle-times"
+version = "0.1.0"
+description = "Add your description here"
+requires-python = ">=3.14"
+dependencies = [
+    "feedparser>=6.0.14",
+    "google-genai>=2.18.1",
+    "gtts>=2.5.4",
+    "pillow>=12.3.0",
+    "python-dotenv>=1.2.2",
+    "rapidfuzz>=3.14.5",
+    "requests>=2.34.2",
+    "schedule>=1.2.2",
+    "trafilatura>=2.2.0",
+]
