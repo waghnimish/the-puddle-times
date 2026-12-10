@@ -74,7 +74,7 @@ def _is_video_url(url: str) -> bool:
     return low.endswith((".mp4", ".mov", ".webm"))
 
 
-def download_valid_media(url: str, dest_base: Path) -> Optional[Path]:
+def download_valid_media(url: str, dest_base: Path) -> Path | None:
     """Download an image (>= 300x200) or video clip and return its saved Path, or None."""
     try:
         resp = requests.get(url, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
