@@ -18,6 +18,7 @@ MODULES = [
     "build_video",
     "r2_sync",
     "publish",
+    "telegram_gate",
 ]
 
 
