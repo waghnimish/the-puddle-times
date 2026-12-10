@@ -392,8 +392,10 @@ def compose_closing_vitals_frame(
     key_stat_num: str,
     key_stat_desc: str,
     key_stat_source: str,
-    co2_ppm: str = "426.8",
-    warming_c: str = "+1.48",
+    co2_ppm: str = "431.3",
+    sea_ice_mkm2: str = "10.53",
+    sea_level_mm: str = "+85.0",
+    ocean_temp_c: str = "+1.12",
     subtitle: str = "",
 ) -> Image.Image:
     """Render the 4B Hybrid Closing Climate Vitals screen in the locked E1-C frame."""
@@ -427,26 +429,32 @@ def compose_closing_vitals_frame(
         dy += 42
     draw.text((tx1 + 28, ty2 - 42), f"SOURCE: {key_stat_source.upper()}", font=fonts["mono_sm"], fill=PALETTE["muted"])
 
-    # Bottom 2 consistent planetary baselines
-    gap = 20
+    # Bottom 2x2 live planetary telemetry grid
+    gap = 18
     by1 = ty2 + gap
     by2 = INNER_Y + INNER_H - pad
-    half_w = (INNER_W - pad * 2 - gap) // 2
+    col_w = (INNER_W - pad * 2 - gap) // 2
+    row_h = (by2 - by1 - gap) // 2
 
     baselines = [
         ("ATMOSPHERIC CO2", co2_ppm, "ppm", "NOAA Mauna Loa", PALETTE["accent"]),
-        ("GLOBAL WARMING", warming_c, "°C", "12-mo avg vs 1850–1900", PALETTE["highlight"]),
+        ("ARCTIC SEA ICE", sea_ice_mkm2, "M km²", "NSIDC Daily v4", PALETTE["highlight"]),
+        ("SEA LEVEL RISE", sea_level_mm, "mm vs 1993", "NOAA Sentinel-6", PALETTE["highlight"]),
+        ("OCEAN TEMP", ocean_temp_c, "°C anomaly", "NOAA NCEI", PALETTE["accent"]),
     ]
     for idx, (lbl, num, unit, src, col) in enumerate(baselines):
-        cx1 = INNER_X + pad + idx * (half_w + gap)
-        cx2 = cx1 + half_w
-        draw.rectangle([cx1, by1, cx2, by2], fill=PALETTE["surface"], outline=PALETTE["ink"], width=3)
-        draw.rectangle([cx1, by1, cx2, by1 + 10], fill=col)
-        draw.text((cx1 + 24, by1 + 42), lbl, font=fonts["mono_bold"], fill=PALETTE["muted"])
-        draw.text((cx1 + 24, by1 + 112), num, font=fonts["card_num"], fill=col)
-        draw.text((cx1 + 24, by1 + 216), unit, font=fonts["card_desc"], fill=PALETTE["ink"])
-        draw.line([(cx1 + 24, by2 - 68), (cx2 - 24, by2 - 68)], fill=PALETTE["mat"], width=2)
-        draw.text((cx1 + 24, by2 - 48), src, font=fonts["mono_sm"], fill=PALETTE["muted"])
+        r_idx, c_idx = divmod(idx, 2)
+        cx1 = INNER_X + pad + c_idx * (col_w + gap)
+        cy1 = by1 + r_idx * (row_h + gap)
+        cx2 = cx1 + col_w
+        cy2 = cy1 + row_h
+        draw.rectangle([cx1, cy1, cx2, cy2], fill=PALETTE["surface"], outline=PALETTE["ink"], width=3)
+        draw.rectangle([cx1, cy1, cx2, cy1 + 8], fill=col)
+        draw.text((cx1 + 20, cy1 + 18), lbl, font=fonts["mono_bold"], fill=PALETTE["muted"])
+        draw.text((cx1 + 20, cy1 + 56), f"{num}", font=fonts["card_num"], fill=col)
+        num_w = int(draw.textlength(f"{num} ", font=fonts["card_num"]))
+        draw.text((cx1 + 20 + num_w, cy1 + 88), unit, font=fonts["mono_bold"], fill=PALETTE["ink"])
+        draw.text((cx1 + 20, cy2 - 34), src, font=fonts["mono_sm"], fill=PALETTE["muted"])
 
     # Closing sign-off & subtitle CTA
     my = FRAME_BOT + 42

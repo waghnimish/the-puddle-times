@@ -69,21 +69,34 @@ def get_audio_duration(file_path: Path) -> float:
         return 0.0
 
 
-def download_valid_image(url: str, dest_path: Path) -> bool:
-    """Download an image URL and verify it is usable (>= 300x200)."""
+def _is_video_url(url: str) -> bool:
+    low = url.lower().split("?")[0]
+    return low.endswith((".mp4", ".mov", ".webm"))
+
+
+def download_valid_media(url: str, dest_base: Path) -> Optional[Path]:
+    """Download an image (>= 300x200) or video clip and return its saved Path, or None."""
     try:
-        resp = requests.get(url, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
+        resp = requests.get(url, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
         resp.raise_for_status()
-        dest_path.write_bytes(resp.content)
-        with Image.open(dest_path) as im:
+        ctype = resp.headers.get("content-type", "").lower()
+        if _is_video_url(url) or "video/" in ctype:
+            dest = dest_base.with_suffix(".mp4")
+            dest.write_bytes(resp.content)
+            if get_audio_duration(dest) > 0.5:
+                return dest
+            return None
+        dest = dest_base.with_suffix(".jpg")
+        dest.write_bytes(resp.content)
+        with Image.open(dest) as im:
             w, h = im.size
             if w < 300 or h < 200:
                 logger.info(f"  Skipping tiny image ({w}x{h}): {url[:60]}")
-                return False
-        return True
+                return None
+        return dest
     except Exception as e:
         logger.warning(f"  Failed to download {url[:60]}: {e}")
-        return False
+        return None
 
 
 def split_subtitle_chunks(text: str, words_per_chunk: int = 11) -> list[str]:
@@ -213,6 +226,19 @@ def render_story_switchover(
     return duration
 
 
+def _extract_video_frames(mp4_path: Path, out_dir: Path, max_sec: float = 7.0) -> list[Image.Image]:
+    """Decode up to max_sec of an MP4 B-roll clip at FPS into fitted INNER_W x INNER_H frames."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg", "-y", "-t", f"{max_sec:.2f}", "-i", str(mp4_path),
+        "-vf", f"fps={FPS},scale={INNER_W}:{INNER_H}:force_original_aspect_ratio=increase,crop={INNER_W}:{INNER_H}",
+        "-q:v", "3", str(out_dir / "v_%04d.jpg"),
+    ]
+    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    paths = sorted(out_dir.glob("v_*.jpg"))
+    return [Image.open(p).convert("RGB") for p in paths]
+
+
 def render_story_segment(
     story_idx: int,
     total_stories: int,
@@ -225,15 +251,11 @@ def render_story_segment(
     span_progress: float,
     out_mp4: Path,
 ) -> float:
-    """Render one story byte with multi-image cuts, inner Ken Burns zoom, and timed subtitle chunks."""
+    """Render one story byte with multi-cut images/video clips, Ken Burns zoom, and timed subtitles."""
     duration = get_audio_duration(audio_path)
     if duration <= 0:
         duration = 18.0
     total_frames = max(1, int(round(duration * FPS)))
-
-    fitted_media = [fit_media_to_locked_frame(Image.open(p)) for p in image_paths]
-    if not fitted_media:
-        fitted_media = [fit_media_to_locked_frame(Image.open(ESCHER_PATH))]
 
     chunks = split_subtitle_chunks(vo_text)
     chunk_weights = [max(1, len(c.split())) for c in chunks]
@@ -244,25 +266,42 @@ def render_story_segment(
         acc += w
         chunk_boundaries.append(acc / total_words)
 
-    n_imgs = len(fitted_media)
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
+        media_slots: list[tuple[str, object]] = []
+        for slot_i, p in enumerate(image_paths):
+            if p.suffix.lower() in (".mp4", ".mov", ".webm"):
+                v_frames = _extract_video_frames(p, tmp_dir / f"vslot_{slot_i}")
+                if v_frames:
+                    media_slots.append(("video", v_frames))
+            else:
+                media_slots.append(("image", fit_media_to_locked_frame(Image.open(p))))
+
+        if not media_slots:
+            media_slots = [("image", fit_media_to_locked_frame(Image.open(ESCHER_PATH)))]
+
+        n_imgs = len(media_slots)
         for f_idx in range(total_frames):
             t_frac = f_idx / max(1, total_frames - 1)
 
-            # Active slideshow image
+            # Active slideshow / video slot
             img_slot = min(n_imgs - 1, int(t_frac * n_imgs))
             local_start = img_slot / n_imgs
             local_frac = (t_frac - local_start) * n_imgs
-            base_media = fitted_media[img_slot]
+            kind, payload = media_slots[img_slot]
 
-            # Subtle inner Ken Burns zoom (1.00 -> 1.06) inside locked 956x892 window
-            scale = 1.0 + 0.06 * local_frac
-            zw, zh = int(INNER_W * scale), int(INNER_H * scale)
-            zoomed = base_media.resize((zw, zh), Image.Resampling.BILINEAR)
-            crop_x = (zw - INNER_W) // 2
-            crop_y = (zh - INNER_H) // 2
-            window_img = zoomed.crop((crop_x, crop_y, crop_x + INNER_W, crop_y + INNER_H))
+            if kind == "video":
+                v_frames = payload
+                slot_f = int(local_frac * len(v_frames)) % len(v_frames)
+                window_img = v_frames[slot_f]
+            else:
+                # Subtle inner Ken Burns zoom (1.00 -> 1.06) inside locked 956x892 window
+                scale = 1.0 + 0.06 * local_frac
+                zw, zh = int(INNER_W * scale), int(INNER_H * scale)
+                zoomed = payload.resize((zw, zh), Image.Resampling.BILINEAR)
+                crop_x = (zw - INNER_W) // 2
+                crop_y = (zh - INNER_H) // 2
+                window_img = zoomed.crop((crop_x, crop_y, crop_x + INNER_W, crop_y + INNER_H))
 
             # Active subtitle chunk
             chunk_idx = 0
@@ -302,8 +341,10 @@ def render_dynamic_outro(vitals: dict, baselines: dict, out_mp4: Path) -> float:
         key_stat_num=vitals.get("number", "426.8 ppm"),
         key_stat_desc=vitals.get("description", "Atmospheric carbon dioxide reaches a new seasonal baseline."),
         key_stat_source=vitals.get("source", "NOAA / COPERNICUS"),
-        co2_ppm=baselines.get("co2_ppm", "426.8"),
-        warming_c=baselines.get("warming_c", "+1.48"),
+        co2_ppm=baselines.get("co2_ppm", "431.3"),
+        sea_ice_mkm2=baselines.get("sea_ice_mkm2", "10.53"),
+        sea_level_mm=baselines.get("sea_level_mm", "+85.0"),
+        ocean_temp_c=baselines.get("ocean_temp_c", "+1.12"),
     )
     frame_no_sub = compose_closing_vitals_frame(**common_kwargs, subtitle="")
     frame_with_sub = compose_closing_vitals_frame(**common_kwargs, subtitle=OUTRO_CTA_TEXT)
@@ -328,7 +369,12 @@ def build_final_video():
     shortlist = json.loads(SHORTLIST_FILE.read_text(encoding="utf-8")) if SHORTLIST_FILE.exists() else []
 
     vitals = parse_gate2_vitals_overrides(SCRIPT_FILE, meta)
-    baselines = meta.get("baselines", {"co2_ppm": "426.8", "warming_c": "+1.48"})
+    baselines = meta.get("baselines", {
+        "co2_ppm": "431.3",
+        "sea_ice_mkm2": "10.53",
+        "sea_level_mm": "+85.0",
+        "ocean_temp_c": "+1.12",
+    })
     meta_stories = meta.get("stories", [])
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -367,7 +413,7 @@ def build_final_video():
             )
             clips.append(sw_clip)
 
-        # Gather up to 3 valid images for this story
+        # Gather up to 3 valid visuals (images or MP4 B-roll) for this story
         urls = list(meta_s.get("image_urls") or short_s.get("image_urls") or [])
         if not urls and short_s.get("image_url"):
             urls = [short_s["image_url"]]
@@ -376,10 +422,11 @@ def build_final_video():
         for u_idx, url in enumerate(urls):
             if len(story_img_paths) >= 3:
                 break
-            dest = OUTPUT_DIR / f"temp_dl_{s_num:02d}_{u_idx}.jpg"
-            if download_valid_image(url, dest):
-                story_img_paths.append(dest)
-                downloaded_temps.append(dest)
+            dest_base = OUTPUT_DIR / f"temp_dl_{s_num:02d}_{u_idx}"
+            saved = download_valid_media(url, dest_base)
+            if saved is not None:
+                story_img_paths.append(saved)
+                downloaded_temps.append(saved)
 
         if not story_img_paths:
             # Fallback to local puddle_motif.png

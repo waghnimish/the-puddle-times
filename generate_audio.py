@@ -31,10 +31,12 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 SCRIPT_FILE = Path("script.md")
+META_FILE = Path("script_meta.json")
+SCRIPT_FEEDBACK_FILE = Path("script_feedback.json")
 AUDIO_DIR = Path("assets/audio")
 TTS_MODEL = "gemini-3.8-flash-tts"
 TTS_VOICE = "Nika"
-RATE_LIMIT_DELAY = 1.5  # gentle spacing between TTS calls
+RATE_LIMIT_DELAY = 16.0  # Free-tier TTS limit is 3 RPM
 
 
 def parse_script_stories(script_path: Path) -> list[dict]:
@@ -90,6 +92,63 @@ def parse_script_stories(script_path: Path) -> list[dict]:
     return stories[:5]
 
 
+def capture_script_feedback(final_stories: list[dict], max_keep: int = 8) -> int:
+    """
+    Compare Gate 2 final stories (from script.md) against original AI drafts in
+    script_meta.json. Save any human rewrites to script_feedback.json for Stage 2
+    few-shot prompting. Returns count of newly captured rewrites.
+    """
+    if not META_FILE.exists():
+        return 0
+    try:
+        meta = json.loads(META_FILE.read_text(encoding="utf-8"))
+        drafts = meta.get("stories", [])
+    except Exception:
+        return 0
+
+    existing = []
+    if SCRIPT_FEEDBACK_FILE.exists():
+        try:
+            existing = json.loads(SCRIPT_FEEDBACK_FILE.read_text(encoding="utf-8")).get("rewrites", [])
+        except Exception:
+            existing = []
+
+    seen_pairs = {(r.get("before_vo", ""), r.get("after_vo", "")) for r in existing}
+    added = 0
+    for st in final_stories:
+        idx = st["index"] - 1
+        if idx < 0 or idx >= len(drafts):
+            continue
+        draft = drafts[idx]
+        b_hl = re.sub(r"\s+", " ", (draft.get("headline") or "").strip())
+        b_vo = re.sub(r"\s+", " ", (draft.get("vo_text") or "").strip())
+        a_hl = re.sub(r"\s+", " ", (st.get("headline") or "").strip())
+        a_vo = re.sub(r"\s+", " ", (st.get("vo_text") or "").strip())
+
+        if not b_vo or not a_vo or (b_vo == a_vo and b_hl == a_hl):
+            continue
+        if (b_vo, a_vo) in seen_pairs:
+            continue
+
+        existing.append({
+            "before_headline": b_hl,
+            "before_vo": b_vo,
+            "after_headline": a_hl,
+            "after_vo": a_vo,
+            "source_name": draft.get("source_name", ""),
+        })
+        seen_pairs.add((b_vo, a_vo))
+        added += 1
+
+    if added:
+        SCRIPT_FEEDBACK_FILE.write_text(
+            json.dumps({"rewrites": existing[-max_keep:]}, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        logger.info(f"📝 Captured {added} Gate 2 rewrite(s) into {SCRIPT_FEEDBACK_FILE} for Stage 2 few-shot learning.")
+    return added
+
+
 def raw_pcm_to_wav(pcm_data: bytes, wav_path: Path, sample_rate: int = 24000):
     with wave.open(str(wav_path), "wb") as wav:
         wav.setnchannels(1)
@@ -106,13 +165,12 @@ def generate_audio():
         sys.exit(1)
 
     AUDIO_DIR.mkdir(parents=True, exist_ok=True)
-    for old_wav in AUDIO_DIR.glob("*.wav"):
-        old_wav.unlink()
-
     stories = parse_script_stories(SCRIPT_FILE)
     if not stories:
         logger.error("Could not parse any story segments from script.md.")
         sys.exit(1)
+
+    capture_script_feedback(stories)
 
     client = genai.Client(api_key=api_key)
     manifest = []
@@ -124,18 +182,29 @@ def generate_audio():
         logger.info(f"Synthesizing [{story['index']}/{len(stories)}]: {story['headline'][:55]}...")
 
         try:
-            resp = client.models.generate_content(
-                model=TTS_MODEL,
-                contents=story["vo_text"],
-                config=types.GenerateContentConfig(
-                    response_modalities=["AUDIO"],
-                    speech_config=types.SpeechConfig(
-                        voice_config=types.VoiceConfig(
-                            prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=TTS_VOICE)
-                        )
-                    ),
-                ),
-            )
+            resp = None
+            for attempt in range(3):
+                try:
+                    resp = client.models.generate_content(
+                        model=TTS_MODEL,
+                        contents=story["vo_text"],
+                        config=types.GenerateContentConfig(
+                            response_modalities=["AUDIO"],
+                            speech_config=types.SpeechConfig(
+                                voice_config=types.VoiceConfig(
+                                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=TTS_VOICE)
+                                )
+                            ),
+                        ),
+                    )
+                    break
+                except Exception as api_err:
+                    if "429" in str(api_err) and attempt < 2:
+                        wait_s = 30
+                        logger.warning(f"  ⏳ TTS 429 rate limit hit; waiting {wait_s}s before retry...")
+                        time.sleep(wait_s)
+                    else:
+                        raise
 
             audio_bytes = None
             for part in resp.candidates[0].content.parts:

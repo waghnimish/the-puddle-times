@@ -18,6 +18,9 @@ wheels/
 output/
 candidates.json
 shortlist.json
+seen_urls.json
+feedback.json
+script_feedback.json
 script.md
 script_meta.json
 audio_manifest.json

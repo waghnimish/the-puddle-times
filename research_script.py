@@ -41,6 +41,7 @@ SHORTLIST_FILE = Path("shortlist.json")
 CANDIDATES_FILE = Path("candidates.json")
 SCRIPT_FILE = Path("script.md")
 META_FILE = Path("script_meta.json")
+SCRIPT_FEEDBACK_FILE = Path("script_feedback.json")
 GEMINI_MODEL = "gemini-flash-lite-latest"
 
 SYSTEM_PROMPT = textwrap.dedent("""
@@ -50,8 +51,9 @@ SYSTEM_PROMPT = textwrap.dedent("""
     Using the 5 approved stories below AND Google Search grounding to verify facts and check for recent updates:
     1. For each of the 5 stories, write:
        - `headline`: Crisp, factual headline (<= 11 words) for the on-screen card.
-       - `vo_text`: Tight, punchy, objective journalistic narration (~36-42 words, 2-3 short sentences). Ground systemic critique in facts, policy, accountability, and real impacts—avoid slogans or preaching.
-    2. Select `key_stat` — whichever single climate metric or data point is MOST SIGNIFICANT today globally (it does NOT need to come from the 5 digest stories; it may come from broader today's climate headlines or verified telemetry):
+       - `vo_text`: Tight, punchy, objective journalistic narration (~46-52 words, 2-3 crisp sentences, targeting ~17-18s spoken runtime). Pack in concrete findings, figures, and real-world impacts from the story—never use vague filler like "tracks rapid environmental changes" or "poses a clear danger." Ground systemic critique in facts, policy, and accountability; avoid slogans or preaching.
+       - `broll_query`: 2-3 concrete visual scene keywords for stock B-roll footage (e.g. "arctic glacier sea ice", "smokestack air pollution", "rainforest fire smoke", "monsoon flood city"). Never use abstract words like "evidence", "research", or "years".
+    2. Select `key_stat` — whichever single climate metric or data point is MOST SIGNIFICANT today globally (it does NOT need to come from the 5 digest stories; it may come from broader today's climate headlines or verified telemetry). Do NOT pick atmospheric CO2 ppm, ocean surface temperature anomaly, Arctic sea ice extent, or sea level rise, as those already appear in the live telemetry grid below:
        - `number`: Short bold figure (e.g. "4x", "426.8 ppm", "+1.52 C", "30%", "$7B")
        - `description`: 1 crisp sentence explaining why it matters (<= 18 words)
        - `source`: Authoritative data/news source (e.g. "COPERNICUS", "NATURE CLIMATE CHANGE", "NOAA")
@@ -62,7 +64,8 @@ SYSTEM_PROMPT = textwrap.dedent("""
         {
           "index": 1,
           "headline": "...",
-          "vo_text": "..."
+          "vo_text": "...",
+          "broll_query": "..."
         }
       ],
       "key_stat": {
@@ -91,13 +94,86 @@ def fetch_live_mauna_loa_co2() -> str:
                     return f"{val:.1f}"
     except Exception as e:
         logger.warning(f"Could not fetch live NOAA CO2 (using fallback): {e}")
-    return "426.8"
+    return "429.4"
+
+
+def fetch_live_arctic_sea_ice() -> str:
+    """Fetch latest daily Arctic Sea Ice Extent (10^6 sq km) from NSIDC v4.0 (0 LLM tokens)."""
+    url = "https://noaadata.apps.nsidc.org/NOAA/G02135/north/daily/data/N_seaice_extent_daily_v4.0.csv"
+    try:
+        resp = requests.get(url, timeout=8, headers={"User-Agent": "ThePuddleTimes/1.0"})
+        resp.raise_for_status()
+        for line in reversed(resp.text.splitlines()):
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 4 and parts[0].isdigit():
+                val = float(parts[3])
+                if val > 0:
+                    return f"{val:.2f}"
+    except Exception as e:
+        logger.warning(f"Could not fetch live NSIDC Arctic sea ice (using fallback): {e}")
+    return "10.53"
+
+
+def fetch_live_sea_level_rise() -> str:
+    """Fetch latest global mean sea level rise (mm since 1993) from NOAA STAR (0 LLM tokens)."""
+    url = "https://www.star.nesdis.noaa.gov/socd/lsa/SeaLevelRise/slr/slr_sla_gbl_free_all_66.csv"
+    try:
+        resp = requests.get(url, timeout=8, headers={"User-Agent": "ThePuddleTimes/1.0"})
+        resp.raise_for_status()
+        for line in reversed(resp.text.splitlines()):
+            if not line.strip() or line.startswith("#") or line.lower().startswith("year"):
+                continue
+            vals = [x.strip() for x in line.split(",")[1:] if x.strip()]
+            if vals:
+                val = float(vals[-1])
+                return f"+{val:.1f}" if val >= 0 else f"{val:.1f}"
+    except Exception as e:
+        logger.warning(f"Could not fetch live NOAA sea level rise (using fallback): {e}")
+    return "+85.0"
+
+
+def fetch_live_ocean_temp() -> str:
+    """Fetch latest global ocean surface temp anomaly (°C vs 1901-2000) from NOAA NCEI (0 LLM tokens)."""
+    end_year = max(2026, datetime.now().year)
+    url = f"https://www.ncei.noaa.gov/access/monitoring/climate-at-a-glance/global/time-series/globe/ocean/1/0/2020-{end_year}.json"
+    try:
+        resp = requests.get(url, timeout=8, headers={"User-Agent": "ThePuddleTimes/1.0"})
+        resp.raise_for_status()
+        data = resp.json().get("data", {})
+        if data:
+            latest_key = sorted(data.keys())[-1]
+            dep = float(data[latest_key]["departure"])
+            return f"+{dep:.2f}" if dep >= 0 else f"{dep:.2f}"
+    except Exception as e:
+        logger.warning(f"Could not fetch live NOAA ocean temp (using fallback): {e}")
+    return "+1.12"
+
+
+def load_script_feedback(n: int = 4) -> str:
+    """Load the last N Gate 2 human rewrites as few-shot examples for Stage 2."""
+    if not SCRIPT_FEEDBACK_FILE.exists():
+        return ""
+    try:
+        rewrites = json.loads(SCRIPT_FEEDBACK_FILE.read_text(encoding="utf-8")).get("rewrites", [])
+    except Exception:
+        return ""
+    if not rewrites:
+        return ""
+
+    lines = ["RECENT EDITOR REWRITES (match this factual density, tone, and conciseness):"]
+    for i, rw in enumerate(rewrites[-n:], 1):
+        lines.append(
+            f"Example {i}:\n"
+            f"  Before: {rw.get('before_vo', '')}\n"
+            f"  After : {rw.get('after_vo', '')}"
+        )
+    return "\n".join(lines)
 
 
 def build_research_prompt(stories: list[dict], broader_headlines: list[str]) -> str:
     blocks = ["APPROVED 5 STORIES:\n"]
     for i, story in enumerate(stories, 1):
-        content = (story.get("content") or story.get("summary") or "")[:1400]
+        content = (story.get("content") or story.get("summary") or "")[:3500]
         blocks.append(textwrap.dedent(f"""
             [Story {i}]
             Title: {story['title']}
@@ -109,6 +185,10 @@ def build_research_prompt(stories: list[dict], broader_headlines: list[str]) -> 
     if broader_headlines:
         blocks.append("\nOTHER RECENT CLIMATE HEADLINES (for Key Stat consideration only):")
         blocks.extend(f"- {h}" for h in broader_headlines[:6])
+
+    few_shot = load_script_feedback(n=4)
+    if few_shot:
+        blocks.append(few_shot)
 
     blocks.append("\nVerify key facts via Google Search and return ONLY the JSON object.")
     return "\n\n".join(blocks)
@@ -141,22 +221,141 @@ def _gather_grounding_urls(response) -> list[str]:
     return urls
 
 
+def _visual_search_query(headline: str) -> str:
+    """Extract 3-4 concrete visual keywords from a story headline for B-roll lookup."""
+    stop = {
+        "the", "a", "an", "in", "on", "at", "to", "for", "of", "and", "or",
+        "as", "is", "are", "was", "that", "this", "with", "from", "by", "its",
+        "new", "study", "report", "research", "shows", "warns", "finds", "data",
+        "reveals", "says", "scientists", "researchers", "experts", "despite",
+    }
+    words = [w for w in re.findall(r"[A-Za-z]{3,}", headline) if w.lower() not in stop]
+    return " ".join(words[:4]) or headline
+
+
+def _fetch_pixabay_broll(query: str, api_key: str, max_items: int = 2) -> list[str]:
+    """Fetch royalty-free HD B-roll MP4 URLs from Pixabay if PIXABAY_API_KEY is set."""
+    if not api_key:
+        return []
+    try:
+        r = requests.get(
+            "https://pixabay.com/api/videos/",
+            params={
+                "key": api_key,
+                "q": query,
+                "video_type": "film",
+                "per_page": 5,
+                "safesearch": "true",
+            },
+            headers={"User-Agent": "ThePuddleTimes/1.0"},
+            timeout=8,
+        )
+        if not r.ok:
+            return []
+        clips = []
+        for hit in r.json().get("hits", []):
+            vids = hit.get("videos") or {}
+            chosen = vids.get("medium") or vids.get("small") or vids.get("large") or {}
+            url = chosen.get("url")
+            if url:
+                clips.append(url)
+            if len(clips) >= max_items:
+                break
+        return clips
+    except Exception:
+        return []
+
+
+def _fetch_pexels_broll(query: str, api_key: str, max_items: int = 2) -> list[str]:
+    """Fetch royalty-free HD B-roll MP4 URLs from Pexels if PEXELS_API_KEY is set."""
+    if not api_key:
+        return []
+    try:
+        r = requests.get(
+            "https://api.pexels.com/videos/search",
+            params={"query": query, "per_page": 4, "orientation": "portrait"},
+            headers={"Authorization": api_key, "User-Agent": "ThePuddleTimes/1.0"},
+            timeout=8,
+        )
+        if not r.ok:
+            return []
+        clips = []
+        for vid in r.json().get("videos", []):
+            files = sorted(
+                [f for f in vid.get("video_files", []) if (f.get("width") or 0) >= 640],
+                key=lambda f: f.get("width") or 9999,
+            )
+            if files and files[0].get("link"):
+                clips.append(files[0]["link"])
+            if len(clips) >= max_items:
+                break
+        return clips
+    except Exception:
+        return []
+
+
+def _fetch_wikimedia_images(query: str, max_items: int = 2) -> list[str]:
+    """Fetch free CC/public-domain photos from Wikimedia Commons (0 API key)."""
+    try:
+        r = requests.get(
+            "https://commons.wikimedia.org/w/api.php",
+            params={
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": f"{query} filetype:bitmap",
+                "gsrnamespace": 6,
+                "gsrlimit": 6,
+                "prop": "imageinfo",
+                "iiprop": "url|size|mime",
+                "iiurlwidth": 1080,
+                "format": "json",
+            },
+            headers={"User-Agent": "ThePuddleTimes/1.0 (+https://github.com/waghnimish/the-puddle-times)"},
+            timeout=8,
+        )
+        if not r.ok:
+            return []
+        pages = (r.json().get("query") or {}).get("pages") or {}
+        urls = []
+        for page in pages.values():
+            info = (page.get("imageinfo") or [{}])[0]
+            mime = info.get("mime", "")
+            w = info.get("width", 0)
+            h = info.get("height", 0)
+            u = info.get("thumburl") or info.get("url")
+            if u and mime in ("image/jpeg", "image/png") and w >= 600 and h >= 400:
+                urls.append(u)
+            if len(urls) >= max_items:
+                break
+        return urls
+    except Exception:
+        return []
+
+
 def enrich_story_images(stories: list[dict], grounding_urls: list[str]) -> list[list[str]]:
-    """Ensure each story has up to 3 clean candidate image URLs without extra LLM calls."""
+    """Ensure each story has up to 3 clean candidate visuals (article photos + B-roll fallback)."""
+    pixabay_key = os.getenv("PIXABAY_API_KEY", "").strip()
+    pexels_key = os.getenv("PEXELS_API_KEY", "").strip()
     all_images = []
     for story in stories:
         imgs = list(story.get("image_urls") or [])
         if story.get("image_url") and story["image_url"] not in imgs:
             imgs.insert(0, story["image_url"])
 
-        # Top up from the story's own article HTML if needed
-        if len(imgs) < 3 and story.get("url"):
-            _, html_imgs = fetch_article_data(story["url"])
-            for u in html_imgs:
-                if u not in imgs:
-                    imgs.append(u)
-                if len(imgs) >= 3:
+        # Top up from the story's own article HTML (or clustered alternate sources) if needed
+        if len(imgs) < 3:
+            urls_to_check = [story.get("url")] + [
+                a.get("url") for a in (story.get("alternate_sources") or [])[:2]
+            ]
+            for u_check in urls_to_check:
+                if not u_check or len(imgs) >= 3:
                     break
+                _, _, html_imgs, _ = fetch_article_data(u_check)
+                for u in html_imgs:
+                    if u not in imgs:
+                        imgs.append(u)
+                    if len(imgs) >= 3:
+                        break
 
         all_images.append(imgs[:4])
 
@@ -178,7 +377,24 @@ def enrich_story_images(stories: list[dict], grounding_urls: list[str]) -> list[
             if len(imgs) >= 3:
                 break
 
-    return all_images
+    # Final B-roll top-up (Pixabay MP4 -> Pexels MP4 -> free Wikimedia Commons photos)
+    for story, imgs in zip(stories, all_images):
+        if len(imgs) >= 3:
+            continue
+        query = (story.get("broll_query") or "").strip() or _visual_search_query(
+            story.get("headline") or story.get("title", "")
+        )
+        needed = 3 - len(imgs)
+        broll = _fetch_pixabay_broll(query, pixabay_key, max_items=needed)
+        if len(broll) < needed:
+            broll.extend(_fetch_pexels_broll(query, pexels_key, max_items=needed - len(broll)))
+        if len(broll) < needed:
+            broll.extend(_fetch_wikimedia_images(query, max_items=needed - len(broll)))
+        for u in broll:
+            if u not in imgs:
+                imgs.append(u)
+
+    return [imgs[:4] for imgs in all_images]
 
 
 def write_script():
@@ -207,7 +423,8 @@ def write_script():
             shortlist_titles = {s["title"] for s in stories}
             for c in cand_data.get("candidates", []):
                 if c.get("title") and c["title"] not in shortlist_titles:
-                    broader_headlines.append(f"{c['title']} ({c.get('one_line_pitch', '')})")
+                    lead = c.get("lead_summary") or c.get("one_line_pitch") or ""
+                    broader_headlines.append(f"{c['title']} ({lead})" if lead else c["title"])
         except Exception:
             pass
 
@@ -237,15 +454,22 @@ def write_script():
         data = _extract_json_payload(response.text)
         grounding_urls = []
 
+    ai_stories = data.get("stories", [])
+    for idx, orig in enumerate(stories):
+        if idx < len(ai_stories):
+            if ai_stories[idx].get("headline"):
+                orig["headline"] = ai_stories[idx]["headline"]
+            if ai_stories[idx].get("broll_query"):
+                orig["broll_query"] = ai_stories[idx]["broll_query"]
+
     logger.info("🖼️  Collecting multi-image sets for story slideshows...")
     story_images = enrich_story_images(stories, grounding_urls)
-
-    logger.info("🌡️  Fetching live NOAA Mauna Loa CO2 baseline...")
-    co2_ppm = fetch_live_mauna_loa_co2()
-    warming_c = "+1.48"  # Copernicus 12-mo global surface anomaly baseline
-
-    ai_stories = data.get("stories", [])
     key_stat = data.get("key_stat", {})
+    logger.info("🌡️  Fetching live NOAA / NSIDC climate telemetry...")
+    co2_ppm = fetch_live_mauna_loa_co2()
+    sea_ice_mkm2 = fetch_live_arctic_sea_ice()
+    sea_level_mm = fetch_live_sea_level_rise()
+    ocean_temp_c = fetch_live_ocean_temp()
     stat_num = str(key_stat.get("number", "426.8 ppm"))
     stat_desc = str(key_stat.get("description", "Atmospheric CO2 reaches a new seasonal baseline."))
     stat_src = str(key_stat.get("source", "NOAA / COPERNICUS"))
@@ -274,7 +498,7 @@ def write_script():
         orig = stories[idx]
         ai_item = ai_stories[idx] if idx < len(ai_stories) else {}
         headline = (ai_item.get("headline") or orig.get("title", "")).strip()
-        vo_text = (ai_item.get("vo_text") or orig.get("one_line_pitch", "")).strip()
+        vo_text = (ai_item.get("vo_text") or orig.get("lead_summary") or orig.get("one_line_pitch", "")).strip()
         src_name = orig.get("source_name", "Unknown")
         t_start, t_end = time_slots[idx]
 
@@ -302,7 +526,7 @@ def write_script():
         f"- **Stat:** {stat_num}",
         f"- **Description:** {stat_desc}",
         f"- **Source:** {stat_src}",
-        f"- **Baselines:** CO2 {co2_ppm} ppm | Global Warming {warming_c} °C",
+        f"- **Baselines:** CO2 {co2_ppm} ppm | Arctic Sea Ice {sea_ice_mkm2} M km² | Sea Level {sea_level_mm} mm | Ocean Temp {ocean_temp_c} °C",
         "",
     ])
 
@@ -318,7 +542,9 @@ def write_script():
         },
         "baselines": {
             "co2_ppm": co2_ppm,
-            "warming_c": warming_c,
+            "sea_ice_mkm2": sea_ice_mkm2,
+            "sea_level_mm": sea_level_mm,
+            "ocean_temp_c": ocean_temp_c,
         },
         "grounding_urls": grounding_urls[:10],
     }

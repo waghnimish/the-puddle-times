@@ -1,188 +1,260 @@
 """
 gate1.py — The Puddle Times
-Gate 1: Human Story Selection
+Gate 1: Full-Slate Story Selection + LinUCB Contextual Bandit Feedback
 
-Reads candidates.json, presents each story for editorial review,
-collects approve/reject decisions and optional feedback notes,
-then saves everything to feedback.json for the self-learning scorer.
+Shows the entire Top-10 slate at once so you can compare all candidates before
+committing to your 5 picks:
+  - `1 3 5 6 8`  Select stories for today's video (y: +1.0 RL)
+  - `x 4 9`      Flag bad fits / noise (x: -1.0 RL)
+  - `v 6`        Inspect story #6 in detail (lead, content preview, URL, breakdown)
+  - `q`          Quit without saving
 
-Usage:
-    python gate1.py
+Unflagged, unpicked stories are automatically logged as `n` (-0.15 RL: good
+story, just skipped today). Updates feedback.json and writes shortlist.json.
 """
 
 import json
 import os
+import re
 import sys
 import textwrap
 from datetime import datetime, timezone
 from pathlib import Path
 
+from scorer import (
+    append_prototype,
+    load_bandit_state,
+    load_prototype_memory,
+    update_bandit_state,
+)
+from scraper import load_seen_urls, save_seen_urls
+
 CANDIDATES_FILE = Path("candidates.json")
-FEEDBACK_FILE   = Path("feedback.json")
-TOP_N_TO_REVIEW = 10   # How many candidates to show for review
+FEEDBACK_FILE = Path("feedback.json")
+TOP_N_TO_REVIEW = 10
+
+REWARD_MAP = {
+    "y": 1.0,
+    "n": -0.15,
+    "x": -1.0,
+}
+
+SCALE_BADGES = {
+    "planetary_ripple": "🌍 Planetary",
+    "structural_precedent": "⚖️  Precedent",
+    "acute_mass_toll": "🚨 Mass Toll",
+}
 
 
-# ─────────────────────────────────────────────
-#  Terminal helpers
-# ─────────────────────────────────────────────
-
-def _clear():
+def _clear() -> None:
     os.system("cls" if os.name == "nt" else "clear")
 
 
-def _hr(char="─", width=70):
+def _hr(char: str = "─", width: int = 76) -> None:
     print(char * width)
 
 
-def _wrap(text: str, indent: int = 4, width: int = 70) -> str:
-    return textwrap.fill(text, width=width, initial_indent=" " * indent,
-                         subsequent_indent=" " * indent)
+def _wrap(text: str, indent: int = 6, width: int = 76) -> str:
+    return textwrap.fill(
+        text,
+        width=width,
+        initial_indent=" " * indent,
+        subsequent_indent=" " * indent,
+    )
 
 
 def _color(text: str, code: str) -> str:
-    """Wrap text in ANSI color codes."""
     codes = {
-        "green":  "\033[92m",
-        "red":    "\033[91m",
+        "green": "\033[92m",
+        "red": "\033[91m",
         "yellow": "\033[93m",
-        "cyan":   "\033[96m",
-        "bold":   "\033[1m",
-        "dim":    "\033[2m",
-        "reset":  "\033[0m",
+        "cyan": "\033[96m",
+        "bold": "\033[1m",
+        "dim": "\033[2m",
+        "reset": "\033[0m",
     }
     return f"{codes.get(code, '')}{text}{codes['reset']}"
 
 
-# ─────────────────────────────────────────────
-#  Feedback persistence
-# ─────────────────────────────────────────────
-
 def load_feedback_store() -> dict:
     if FEEDBACK_FILE.exists():
         try:
-            return json.loads(FEEDBACK_FILE.read_text(encoding="utf-8"))
+            data = json.loads(FEEDBACK_FILE.read_text(encoding="utf-8"))
+            if "bandit" not in data:
+                data["bandit"] = load_bandit_state(FEEDBACK_FILE)
+            if "prototypes" not in data:
+                data["prototypes"] = load_prototype_memory(FEEDBACK_FILE)
+            return data
         except Exception:
             pass
-    return {"feedback": [], "approved_sessions": []}
+    return {
+        "feedback": [],
+        "approved_sessions": [],
+        "bandit": load_bandit_state(FEEDBACK_FILE),
+        "prototypes": load_prototype_memory(FEEDBACK_FILE),
+    }
 
 
-def save_feedback_store(store: dict):
+def save_feedback_store(store: dict) -> None:
     FEEDBACK_FILE.write_text(
         json.dumps(store, indent=2, ensure_ascii=False),
-        encoding="utf-8"
+        encoding="utf-8",
     )
 
 
-def append_feedback(store: dict, article: dict, approved: bool, feedback_text: str):
+def append_feedback(
+    store: dict,
+    article: dict,
+    decision: str,
+    feedback_text: str = "",
+) -> None:
+    reward = REWARD_MAP[decision]
+    features = article.get("bandit_features") or []
+
     store["feedback"].append({
-        "title":       article["title"],
-        "url":         article.get("url", ""),
-        "source":      article.get("source_name", ""),
-        "score":       article.get("score", 0),
-        "approved":    approved,
-        "feedback":    feedback_text.strip(),
+        "title": article["title"],
+        "url": article.get("url", ""),
+        "source": article.get("source_name", ""),
+        "pillar": article.get("pillar", ""),
+        "scale_mode": article.get("scale_mode", ""),
+        "score": article.get("score", 0),
+        "decision": decision,
+        "approved": decision == "y",
+        "reward": reward,
+        "features": features,
+        "score_breakdown": article.get("score_breakdown", {}),
+        "feedback": feedback_text.strip(),
         "reviewed_at": datetime.now(timezone.utc).isoformat(),
     })
 
+    if features:
+        store["bandit"] = update_bandit_state(
+            store.get("bandit") or load_bandit_state(FEEDBACK_FILE),
+            features,
+            reward,
+        )
 
-# ─────────────────────────────────────────────
-#  Display helpers
-# ─────────────────────────────────────────────
+    if decision in ("y", "x"):
+        proto_text = f"{article['title']}. {article.get('lead_summary', '')}"
+        if feedback_text.strip():
+            proto_text = f"{proto_text} ({feedback_text.strip()})"
+        store["prototypes"] = append_prototype(
+            store.get("prototypes") or {"pos": [], "neg": []},
+            decision,
+            proto_text,
+        )
 
-def display_story(index: int, total: int, article: dict):
+
+def display_slate(candidates: list[dict], generated_at: str, n_rl: int, bad_fits: set[int]) -> None:
     _clear()
     _hr("═")
-    print(_color(f"  🌊 THE PUDDLE TIMES — Gate 1 Review", "bold"))
-    print(_color(f"  Story {index} of {total}", "dim"))
+    print(
+        _color("  🌊 THE PUDDLE TIMES — Gate 1: Full-Slate Selection", "bold")
+        + _color(f"   (RL decisions: {n_rl})", "cyan")
+    )
+    print(_color(f"  Generated: {generated_at}   |   Showing {len(candidates)} stories", "dim"))
     _hr("═")
     print()
 
-    score = article.get("score", 0)
-    score_color = "green" if score >= 75 else "yellow" if score >= 55 else "red"
-    print(_color(f"  [{score}/100]", score_color) + "  " +
-          _color(article["title"], "bold"))
-    print()
-    print(_color("  Source:", "dim") + f" {article.get('source_name', 'Unknown')}")
-    print(_color("  URL:   ", "dim") + f" {article.get('url', '')[:80]}")
-    print()
+    for idx, art in enumerate(candidates, 1):
+        score = art.get("score", 0)
+        sc_col = "green" if score >= 65 else "yellow" if score >= 45 else "red"
+        flag = _color(" [x BAD FIT]", "red") if idx in bad_fits else ""
 
-    # Score breakdown
-    breakdown = article.get("score_breakdown") or {}
-    if breakdown:
-        _hr()
-        print(_color("  Score breakdown:", "cyan"))
-        labels = {
-            "scale_reach":        f"Scale / Reach          /25",
-            "scientific_urgency": f"Scientific Urgency     /25",
-            "actionability":      f"Actionability          /20",
-            "human_impact":       f"Human & Eco Impact     /15",
-            "source_authority":   f"Source Authority       /15",
-        }
-        for key, label in labels.items():
-            val = breakdown.get(key, "?")
-            bar = "█" * (val or 0) + "░" * (int(label.split("/")[1]) - (val or 0))
-            print(f"    {label}  {bar}  {val}")
+        pillar_label = art.get("pillar_label", art.get("pillar", "General"))
+        scale_label = SCALE_BADGES.get(art.get("scale_mode", ""), art.get("scale_mode", ""))
+        alts = len(art.get("alternate_sources") or [])
+        alt_str = f" (+{alts} alt)" if alts else ""
 
-    # Pitch & rationale
-    pitch = article.get("one_line_pitch", "")
-    rationale = article.get("rationale", "")
-    if pitch:
+        print(
+            _color(f"  {idx:>2}. ", "bold")
+            + _color(f"[{score:>2}/100]", sc_col)
+            + f"  {_color(art['title'], 'bold')}{flag}"
+        )
+        print(
+            _color("      ", "dim")
+            + f"{art.get('source_name', 'Unknown')}{alt_str}  |  "
+            + _color(pillar_label, "cyan")
+            + f"  |  {scale_label}"
+        )
+        lead = art.get("lead_summary", "")
+        if lead:
+            print(_color(_wrap(lead, indent=6), "dim"))
         print()
-        _hr()
-        print(_color("  Video pitch:", "cyan"))
-        print(_wrap(f'"{pitch}"'))
-    if rationale:
-        print()
-        print(_color("  Editorial rationale:", "cyan"))
-        print(_wrap(rationale))
 
-    print()
+    _hr()
+    print(_color("  Commands:", "bold"))
+    print("    1 3 5 6 8   Pick up to 5 stories for today (unpicked = 'n', flagged = 'x')")
+    print("    x 4 9       Toggle bad fit / noise (-1.0 RL) on story numbers")
+    print("    v 6         View story #6 details (URL, score breakdown, text preview)")
+    print("    q           Quit without saving")
     _hr()
 
 
-def prompt_decision() -> tuple[bool | None, str]:
-    """
-    Ask the editor for approve / reject / skip.
-    Returns (approved: bool | None, feedback: str).
-    None means skip (don't record).
-    """
-    print(_color("  Decision:", "bold"))
-    print("    [a]  ✅  Approve (add to today's shortlist)")
-    print("    [r]  ❌  Reject")
-    print("    [s]      Skip (don't record)")
-    print("    [q]      Quit and save progress")
+def display_detail(idx: int, art: dict) -> None:
+    _clear()
+    _hr("═")
+    print(_color(f"  Story #{idx} Details — [{art.get('score', 0)}/100]", "bold"))
+    _hr("═")
     print()
+    print(_color(f"  {art['title']}", "bold"))
+    print(_color(f"  Source: ", "dim") + f"{art.get('source_name', 'Unknown')}")
+    print(_color(f"  Pillar: ", "dim") + f"{art.get('pillar_label', '')}  |  Scale: {art.get('scale_mode', '')}")
+    print(_color(f"  URL:    ", "dim") + f"{art.get('url', '')}")
 
-    while True:
-        choice = input("  → ").strip().lower()
-        if choice in ("a", "r", "s", "q"):
-            break
-        print(_color("  Please enter a, r, s, or q.", "yellow"))
+    alts = art.get("alternate_sources") or []
+    if alts:
+        print(_color(f"  Clustered alternates ({len(alts)}):", "dim"))
+        for a in alts:
+            print(f"    - {a.get('source_name', '')}: {a.get('title', '')[:65]}")
 
-    if choice == "q":
-        return None, "__quit__"
-    if choice == "s":
-        return None, ""
+    bd = art.get("score_breakdown") or {}
+    if bd:
+        print()
+        _hr()
+        print(_color("  Score breakdown (0 Gemini calls):", "cyan"))
+        print(
+            f"    Core Merit (Pillar {bd.get('pillar_fit', 0):.2f} × Scale {bd.get('scale_fit', 0):.2f}): "
+            f"{bd.get('core_merit', 0):.1f}/72"
+        )
+        print(
+            f"    Concreteness: {bd.get('concreteness', 0):.1f}/10   "
+            f"Visibility: {bd.get('visibility', 0):.1f}/6   "
+            f"RL: {bd.get('rl_adjustment', 0):+.1f} "
+            f"(LinUCB {bd.get('linucb_adjustment', 0):+.1f} / Proto {bd.get('proto_adjustment', 0):+.1f})"
+        )
 
-    approved = choice == "a"
+    body = re.sub(r"\s+", " ", (art.get("content") or art.get("summary") or "")).strip()
+    if body:
+        print()
+        _hr()
+        print(_color("  Extracted text preview:", "cyan"))
+        print(_wrap(body[:700] + ("..." if len(body) > 700 else ""), indent=4))
 
-    # Optional feedback note
     print()
-    print(_color("  Feedback note ", "cyan") +
-          _color("(optional — press Enter to skip):", "dim"))
-    print(_color("  This will be learned by the scorer for future runs.", "dim"))
-    feedback = input("  → ").strip()
-
-    return approved, feedback
+    _hr()
+    input(_color("  Press Enter to return to the slate...", "dim"))
 
 
-# ─────────────────────────────────────────────
-#  Main review session
-# ─────────────────────────────────────────────
+def _parse_indices(raw: str, max_n: int) -> list[int] | None:
+    tokens = [t for t in re.split(r"[\s,]+", raw.strip()) if t]
+    if not tokens:
+        return None
+    nums = []
+    for t in tokens:
+        if not t.isdigit():
+            return None
+        val = int(t)
+        if val < 1 or val > max_n:
+            return None
+        if val not in nums:
+            nums.append(val)
+    return nums
 
-def run_gate1():
+
+def run_gate1() -> None:
     if not CANDIDATES_FILE.exists():
-        print("❌  candidates.json not found. Run `python ingest.py` first.")
+        print("❌  candidates.json not found. Run `uv run python ingest.py` first.")
         sys.exit(1)
 
     data = json.loads(CANDIDATES_FILE.read_text(encoding="utf-8"))
@@ -194,86 +266,115 @@ def run_gate1():
         sys.exit(1)
 
     store = load_feedback_store()
-    approved_this_session = []
-    reviewed_count = 0
+    bad_fits: dict[int, str] = {}
+    picked_indices: list[int] = []
 
-    _clear()
-    _hr("═")
-    print(_color("  🌊 THE PUDDLE TIMES — Gate 1: Story Selection", "bold"))
-    print(f"  Leaderboard from: {generated_at}")
-    print(f"  {len(candidates)} stories to review")
-    _hr("═")
-    print()
-    print("  You will approve or reject each story. Your decisions and any")
-    print("  feedback notes will be saved and used to improve future scoring.")
-    print()
-    input(_color("  Press Enter to begin...", "dim"))
-
-    for i, article in enumerate(candidates, 1):
-        display_story(i, len(candidates), article)
-        approved, feedback = prompt_decision()
-
-        if feedback == "__quit__":
-            print()
-            print(_color("  Saving progress and quitting...", "yellow"))
-            break
-
-        if approved is None:
-            # Skip — don't record
+    while True:
+        display_slate(
+            candidates,
+            generated_at,
+            store["bandit"].get("n_decisions", 0),
+            bad_fits,
+        )
+        raw = input("  → ").strip()
+        if not raw:
             continue
 
-        append_feedback(store, article, approved, feedback)
-        reviewed_count += 1
+        low = raw.lower()
+        if low == "q":
+            print(_color("\n  Exited without saving.", "yellow"))
+            return
 
-        if approved:
-            approved_this_session.append(article)
-            print()
-            print(_color("  ✅ Approved!", "green"))
+        if low.startswith("v "):
+            nums = _parse_indices(low[2:], len(candidates))
+            if nums and len(nums) == 1:
+                display_detail(nums[0], candidates[nums[0] - 1])
+            else:
+                print(_color("  Usage: v <story_number>", "yellow"))
+                input(_color("  Press Enter...", "dim"))
+            continue
+
+        if low.startswith("x "):
+            rest = raw[2:].strip()
+            note_part = ""
+            if ":" in rest:
+                idx_part, note_part = rest.split(":", 1)
+            elif " - " in rest:
+                idx_part, note_part = rest.split(" - ", 1)
+            else:
+                idx_part = rest
+            nums = _parse_indices(idx_part, len(candidates))
+            if nums:
+                for n in nums:
+                    if n in bad_fits and not note_part.strip():
+                        bad_fits.pop(n, None)
+                    else:
+                        bad_fits[n] = note_part.strip()
+            else:
+                print(_color("  Usage: x <num1> [num2 ...] [: optional reason]", "yellow"))
+                input(_color("  Press Enter...", "dim"))
+            continue
+
+        nums = _parse_indices(raw, len(candidates))
+        if nums is None:
+            print(_color("  Invalid input. Enter story numbers (e.g. `1 3 5 6 8`), `v N`, `x N`, or `q`.", "yellow"))
+            input(_color("  Press Enter...", "dim"))
+            continue
+
+        if len(nums) > 5:
+            print(_color("  Please pick at most 5 stories.", "yellow"))
+            input(_color("  Press Enter...", "dim"))
+            continue
+
+        overlap = [n for n in nums if n in bad_fits]
+        if overlap:
+            for n in overlap:
+                bad_fits.pop(n, None)
+
+        picked_indices = nums
+        break
+
+    note = input(_color("  Optional session note (Enter to skip): ", "dim")).strip()
+
+    approved_this_session = []
+    for idx, art in enumerate(candidates, 1):
+        if idx in picked_indices:
+            decision = "y"
+            approved_this_session.append(art)
+            item_note = note
+        elif idx in bad_fits:
+            decision = "x"
+            item_note = bad_fits[idx]
         else:
-            print()
-            print(_color("  ❌ Rejected.", "red"))
+            decision = "n"
+            item_note = ""
+        append_feedback(store, art, decision, item_note)
 
-        input(_color("  Press Enter to continue...", "dim"))
-
-    # Save feedback
-    session_record = {
+    store["approved_sessions"].append({
         "session_at": datetime.now(timezone.utc).isoformat(),
-        "reviewed":   reviewed_count,
-        "approved":   [a["title"] for a in approved_this_session],
-    }
-    store["approved_sessions"].append(session_record)
+        "reviewed": len(candidates),
+        "approved": [a["title"] for a in approved_this_session],
+    })
     save_feedback_store(store)
 
-    # Save shortlist for Stage 2
-    shortlist_file = Path("shortlist.json")
-    shortlist_file.write_text(
+    Path("shortlist.json").write_text(
         json.dumps(approved_this_session, indent=2, ensure_ascii=False),
-        encoding="utf-8"
+        encoding="utf-8",
     )
 
-    # Summary
+    # Mark reviewed URLs as seen (7-day cache) only after Gate 1 completes
+    seen = load_seen_urls()
+    save_seen_urls(seen, [a["url"] for a in candidates if a.get("url")])
+
     _clear()
     _hr("═")
     print(_color("  🌊 Gate 1 Complete!", "bold"))
     _hr("═")
-    print()
-    print(f"  Reviewed : {reviewed_count} stories")
-    print(f"  Approved : {len(approved_this_session)} stories")
-    print(f"  Feedback saved to: {FEEDBACK_FILE}")
-    print()
-
-    if approved_this_session:
-        print(_color("  ✅ TODAY'S SHORTLIST:", "green"))
-        for i, a in enumerate(approved_this_session, 1):
-            print(f"    {i}. [{a['score']}/100] {a['title'][:65]}")
-            print(_color(f"       Pitch: {a.get('one_line_pitch', '')}", "dim"))
-    else:
-        print(_color("  No stories approved this session.", "yellow"))
-
-    print()
-    _hr()
-    print(_color("  Your feedback will shape future scoring. Stage 2 coming soon!", "dim"))
-    print()
+    print(f"  Approved (y) : {len(approved_this_session)} stories → saved to shortlist.json")
+    print(f"  Bad fit  (x) : {len(bad_fits)} stories")
+    print(f"  Skipped  (n) : {len(candidates) - len(approved_this_session) - len(bad_fits)} stories")
+    print(f"  RL total     : {store['bandit'].get('n_decisions', 0)} decisions in feedback.json")
+    _hr("═")
 
 
 if __name__ == "__main__":

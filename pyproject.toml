@@ -9,8 +9,10 @@ dependencies = [
     "gtts>=2.5.4",
     "pillow>=12.3.0",
     "python-dotenv>=1.2.2",
+    "pyyaml>=6.0.2",
     "rapidfuzz>=3.14.5",
     "requests>=2.34.2",
     "schedule>=1.2.2",
+    "sentence-transformers>=3.0.0",
     "trafilatura>=2.2.0",
 ]

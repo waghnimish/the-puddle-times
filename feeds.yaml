@@ -1,0 +1,288 @@
+# feeds.yaml — The Puddle Times
+# Multi-beat RSS & zero-key discovery feeds.
+# Add/disable outlets here without touching Python code.
+
+anchor_feeds:
+  # ── Earth Science, Ecosystems & Climate ───────────────────────────────────
+  - name: "Carbon Brief"
+    url: "https://www.carbonbrief.org/feed"
+    beat: "earth_science"
+    enabled: true
+
+  - name: "Mongabay"
+    url: "https://news.mongabay.com/feed/"
+    beat: "ecosystems"
+    enabled: true
+
+  - name: "Nature – Climate Change"
+    url: "https://www.nature.com/nclimate.rss"
+    beat: "earth_science"
+    enabled: true
+
+  - name: "Science – Environment"
+    url: "https://www.science.org/rss/news_current.xml"
+    beat: "earth_science"
+    enabled: true
+
+  - name: "Eos (AGU)"
+    url: "https://eos.org/feed"
+    beat: "earth_science"
+    enabled: true
+
+  - name: "Phys.org – Earth"
+    url: "https://phys.org/rss-feed/earth-news/"
+    beat: "earth_science"
+    enabled: true
+
+  - name: "Yale Environment 360"
+    url: "https://e360.yale.edu/feed.xml"
+    beat: "earth_science"
+    enabled: true
+
+  - name: "The Conversation – Env"
+    url: "https://theconversation.com/global/topics/environment-and-energy-14/articles.atom"
+    beat: "earth_science"
+    enabled: true
+
+  - name: "BBC – Science & Env"
+    url: "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml"
+    beat: "earth_science"
+    enabled: true
+
+  - name: "Inside Climate News"
+    url: "https://insideclimatenews.org/feed/"
+    beat: "climate_accountability"
+    enabled: true
+
+  - name: "Grist"
+    url: "https://grist.org/feed/"
+    beat: "climate_justice"
+    enabled: true
+
+  - name: "Climate Home News"
+    url: "https://www.climatechangenews.com/feed/"
+    beat: "climate_policy"
+    enabled: true
+
+  - name: "DeSmog"
+    url: "https://www.desmog.com/feed/"
+    beat: "accountability"
+    enabled: true
+
+  # ── Frontline, Indigenous, Global South & Multi-Beat Investigative ────────
+  - name: "The New Humanitarian"
+    url: "https://www.thenewhumanitarian.org/rss/all.xml"
+    beat: "humanitarian_frontline"
+    enabled: false  # 403 Cloudflare block
+
+  - name: "Indigenous Env Network"
+    url: "https://www.ienearth.org/feed/"
+    beat: "indigenous"
+    enabled: false  # 503 intermittent
+
+  - name: "High Country News"
+    url: "https://www.hcn.org/feed/"
+    beat: "indigenous_land"
+    enabled: true
+
+  - name: "Down To Earth"
+    url: "https://www.downtoearth.org.in/feed"
+    beat: "global_south"
+    enabled: true
+
+  - name: "The Hindu – Sci/Env"
+    url: "https://www.thehindu.com/sci-tech/energy-and-environment/feeder/default.rss"
+    beat: "global_south"
+    enabled: true
+
+  - name: "Dialogue Earth"
+    url: "https://dialogue.earth/en/feed/"
+    beat: "global_south"
+    enabled: true
+
+  - name: "Al Jazeera"
+    url: "https://www.aljazeera.com/xml/rss/all.xml"
+    beat: "global_south"
+    enabled: true
+
+  - name: "ICT News"
+    url: "https://ictnews.org/feed"
+    beat: "indigenous"
+    enabled: false  # trimmed to avoid over-weighting US/CA land-rights beat
+
+  - name: "APTN News"
+    url: "https://www.aptnnews.ca/feed/"
+    beat: "indigenous"
+    enabled: false  # trimmed to avoid over-weighting US/CA land-rights beat
+
+  # ── Africa ────────────────────────────────────────────────────────────────
+  - name: "Daily Maverick"
+    url: "https://www.dailymaverick.co.za/dmrss/"
+    beat: "africa_investigative"
+    enabled: true
+
+  - name: "InfoNile"
+    url: "https://infonile.org/en/feed/"
+    beat: "africa_water_climate"
+    enabled: true
+
+  - name: "The Conversation – Africa"
+    url: "https://theconversation.com/africa/articles.atom"
+    beat: "africa_science"
+    enabled: true
+
+  - name: "African Arguments"
+    url: "https://africanarguments.org/feed/"
+    beat: "africa_investigative"
+    enabled: true
+
+  # ── Latin & South America ─────────────────────────────────────────────────
+  - name: "InfoAmazonia"
+    url: "https://infoamazonia.org/en/feed/"
+    beat: "latam_amazon"
+    enabled: true
+
+  - name: "Brazil Reports"
+    url: "https://brazilreports.com/feed/"
+    beat: "latam_news"
+    enabled: true
+
+  # ── Pacific Islands & Oceania ─────────────────────────────────────────────
+  - name: "RNZ Pacific"
+    url: "https://www.rnz.co.nz/rss/pacific.xml"
+    beat: "pacific_frontline"
+    enabled: true
+
+  - name: "The Guardian – Australia Env"
+    url: "https://www.theguardian.com/au/environment/rss"
+    beat: "oceania_climate"
+    enabled: true
+
+  # ── Southeast & East Asia ─────────────────────────────────────────────────
+  - name: "Rappler"
+    url: "https://www.rappler.com/feed/"
+    beat: "sea_investigative"
+    enabled: true
+
+  - name: "Prachatai English"
+    url: "https://prachataienglish.com/rss.xml"
+    beat: "sea_independent"
+    enabled: true
+
+  - name: "The Diplomat"
+    url: "https://thediplomat.com/feed/"
+    beat: "asia_pacific"
+    enabled: true
+
+  # ── Daily Breaking Climate & World Wires ──────────────────────────────────
+  - name: "UN News – Climate"
+    url: "https://news.un.org/feed/subscribe/en/news/topic/climate-change/feed/rss.xml"
+    beat: "daily_wire"
+    enabled: true
+
+  - name: "France 24 – Planet"
+    url: "https://www.france24.com/en/tag/environment/rss"
+    beat: "daily_wire"
+    enabled: true
+
+  - name: "NPR – Climate"
+    url: "https://feeds.npr.org/1025/rss.xml"
+    beat: "daily_wire"
+    enabled: true
+
+  - name: "CNA – Sustainability"
+    url: "https://www.channelnewsasia.com/api/v1/rss-outbound-feed?_format=xml&category=6511"
+    beat: "sea_daily_wire"
+    enabled: true
+
+  - name: "ProPublica"
+    url: "https://www.propublica.org/feeds/propublica/main"
+    beat: "investigative"
+    enabled: true
+
+  - name: "Truthout"
+    url: "https://truthout.org/feed/"
+    beat: "investigative_movements"
+    enabled: true
+
+  - name: "Drilled"
+    url: "https://drilled.media/feed"
+    beat: "accountability"
+    enabled: true
+
+  - name: "Floodlight News"
+    url: "https://floodlightnews.org/feed/"
+    beat: "accountability"
+    enabled: true
+
+  - name: "The Intercept"
+    url: "https://theintercept.com/feed/?lang=en"
+    beat: "investigative"
+    enabled: true
+
+  - name: "Bellingcat"
+    url: "https://www.bellingcat.com/feed/"
+    beat: "investigative_osint"
+    enabled: true
+
+  - name: "Newslaundry"
+    url: "https://www.newslaundry.com/feed"
+    beat: "investigative_global_south"
+    enabled: true
+
+  - name: "The News Minute"
+    url: "https://www.thenewsminute.com/feed"
+    beat: "investigative_global_south"
+    enabled: true
+
+  - name: "Scroll.in"
+    url: "https://scroll.in/tag/climate-change"
+    type: "html"
+    url_pattern: "/article/"
+    beat: "investigative_global_south"
+    enabled: true
+
+  - name: "The Wire"
+    url: "https://thewire.in/feed"
+    beat: "investigative_global_south"
+    enabled: false  # returns HTML instead of RSS
+
+  - name: "The Guardian – Environment"
+    url: "https://www.theguardian.com/environment/rss"
+    beat: "climate_general"
+    enabled: true
+
+  - name: "The Guardian – Global Dev"
+    url: "https://www.theguardian.com/global-development/rss"
+    beat: "global_south"
+    enabled: true
+
+discovery_feeds:
+  # ── Zero-key aggregators that surface regional & newly launched outlets ───
+  - name: "ReliefWeb – Climate & Disasters"
+    url: "https://reliefweb.int/updates/rss.xml?theme=4591"
+    beat: "humanitarian_frontline"
+    is_discovery: true
+    max_items: 20
+    enabled: true
+
+  - name: "GNews – Climate Migration & Frontline"
+    url: "https://news.google.com/rss/search?q=(%22climate+migration%22+OR+%22climate+displacement%22+OR+%22indigenous+land%22+climate)+when:2d&hl=en-US&gl=US&ceid=US:en"
+    beat: "discovery"
+    is_discovery: true
+    max_items: 15
+    enabled: true
+
+  - name: "GNews – Tipping Points & Earth Systems"
+    url: "https://news.google.com/rss/search?q=(%22tipping+point%22+OR+permafrost+OR+AMOC+OR+%22coral+bleaching%22+OR+%22ocean+warming%22+OR+%22glacier%22)+climate+when:2d&hl=en-US&gl=US&ceid=US:en"
+    beat: "discovery"
+    is_discovery: true
+    max_items: 15
+    enabled: true
+
+  - name: "GNews – Climate Lawsuits & Accountability"
+    url: "https://news.google.com/rss/search?q=(%22climate+lawsuit%22+OR+%22court+rules%22+climate+OR+greenwashing+OR+%22fossil+fuel%22+workers)+when:2d&hl=en-US&gl=US&ceid=US:en"
+    beat: "discovery"
+    is_discovery: true
+    max_items: 15
+    enabled: true
