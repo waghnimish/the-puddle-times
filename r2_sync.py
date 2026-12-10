@@ -30,7 +30,7 @@ def _get_r2_client():
     account_id = os.getenv("R2_ACCOUNT_ID", "").strip()
     access_key = os.getenv("R2_ACCESS_KEY_ID", "").strip()
     secret_key = os.getenv("R2_SECRET_ACCESS_KEY", "").strip()
-    bucket = os.getenv("R2_BUCKET", "").strip()
+    bucket = (os.getenv("R2_BUCKET") or os.getenv("R2_BUCKET_NAME") or "").strip()
     public_url = os.getenv("R2_PUBLIC_URL", "").strip().rstrip("/")
     if not all([account_id, access_key, secret_key, bucket]):
         raise RuntimeError("Missing R2_ACCOUNT_ID / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY / R2_BUCKET in .env")
@@ -124,13 +124,36 @@ def pull_state() -> int:
     return count
 
 
+def cleanup_daily() -> int:
+    """Delete all temporary daily/ video uploads from R2 to conserve free storage."""
+    client, bucket, _ = _get_r2_client()
+    paginator = client.get_paginator("list_objects_v2")
+    deleted = 0
+    for page in paginator.paginate(Bucket=bucket, Prefix="daily/"):
+        keys = [{"Key": obj["Key"]} for obj in page.get("Contents", [])]
+        if keys:
+            client.delete_objects(Bucket=bucket, Delete={"Objects": keys})
+            deleted += len(keys)
+    logger.info(f"Cleaned up {deleted} temporary daily/ object(s) from R2.")
+    return deleted
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)-8s %(message)s")
     parser = argparse.ArgumentParser(description="Cloudflare R2 Asset & State Sync")
     parser.add_argument("--push-branding", action="store_true")
     parser.add_argument("--pull-branding", action="store_true")
+    parser.add_argument("--push-state", action="store_true")
+    parser.add_argument("--pull-state", action="store_true")
+    parser.add_argument("--cleanup-daily", action="store_true")
     args = parser.parse_args()
     if args.push_branding:
         push_branding()
-    elif args.pull_branding:
+    if args.pull_branding:
         pull_branding()
+    if args.push_state:
+        push_state()
+    if args.pull_state:
+        pull_state()
+    if args.cleanup_daily:
+        cleanup_daily()

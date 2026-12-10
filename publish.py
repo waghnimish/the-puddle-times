@@ -24,7 +24,7 @@ from pathlib import Path
 import requests
 from dotenv import load_dotenv
 
-from r2_sync import upload_file_to_r2
+from r2_sync import cleanup_daily, upload_file_to_r2
 from scraper import canonicalize_url
 
 logging.basicConfig(
@@ -394,6 +394,11 @@ def main() -> None:
         upload_instagram(VIDEO_FILE, meta_info)
     if args.target in ("facebook", "all"):
         upload_facebook(VIDEO_FILE, meta_info)
+    if args.target in ("instagram", "facebook", "all"):
+        try:
+            cleanup_daily()
+        except Exception as ce:
+            logger.warning(f"Could not clean up temporary R2 daily/ videos: {ce}")
     if args.target == "postiz":
         upload_postiz(VIDEO_FILE, meta_info)
 
