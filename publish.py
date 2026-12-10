@@ -119,11 +119,17 @@ def build_metadata(meta_path: Path = META_FILE, video_path: Path = VIDEO_FILE) -
         "Sources, links & credits in the first comment.\n\n"
         "#ThePuddleTimes #ClimateNews #Ecology #Environment #Reels"
     )
+    fb_caption = (
+        f"The Puddle Times · {date_str} — 120s Daily Climate & Ecology Digest.\n"
+        "Sources, links & credits in the first comment.\n\n"
+        "#ThePuddleTimes #ClimateNews #Ecology #Environment"
+    )
 
     return {
         "title": title,
         "description": "\n".join(desc_lines),
         "ig_caption": ig_caption,
+        "fb_caption": fb_caption,
         "tags": ["The Puddle Times", "Climate News", "Ecology", "Daily News", "Environment", "Shorts"],
         "duration": duration,
     }
@@ -308,7 +314,7 @@ def upload_facebook(video_path: Path, meta_info: dict, video_url: str | None = N
         data={
             "file_url": video_url,
             "title": meta_info["title"].replace(" #Shorts", ""),
-            "description": meta_info["description"],
+            "description": meta_info["fb_caption"],
             "access_token": page_token,
         },
         timeout=60,
@@ -316,6 +322,17 @@ def upload_facebook(video_path: Path, meta_info: dict, video_url: str | None = N
     resp.raise_for_status()
     fb_id = resp.json()["id"]
     logger.info(f"✅ Published to Facebook Page '{page.get('name')}' (video_id={fb_id})")
+
+    try:
+        requests.post(
+            f"{graph}/{fb_id}/comments",
+            data={"message": meta_info["description"], "access_token": page_token},
+            timeout=20,
+        ).raise_for_status()
+        logger.info("  ✓ Posted full stories & credits as first Facebook comment.")
+    except Exception as ce:
+        logger.warning(f"  Could not post Facebook first comment: {ce}")
+
     return fb_id
 
 

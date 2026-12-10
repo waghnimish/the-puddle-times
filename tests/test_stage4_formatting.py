@@ -62,6 +62,10 @@ class TestStage4Formatting(unittest.TestCase):
         self.assertIn("first comment", ig_caption)
         self.assertNotIn("https://", ig_caption)
 
+        fb_caption = info["fb_caption"]
+        self.assertIn("first comment", fb_caption)
+        self.assertNotIn("https://", fb_caption)
+
 
 if __name__ == "__main__":
     unittest.main()
