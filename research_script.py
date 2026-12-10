@@ -52,7 +52,7 @@ SYSTEM_PROMPT = textwrap.dedent("""
     1. For each of the 5 stories, write:
        - `headline`: Crisp, factual headline (<= 11 words) for the on-screen card.
        - `vo_text`: Tight, punchy, objective journalistic narration (~46-52 words, 2-3 crisp sentences, targeting ~17-18s spoken runtime). Pack in concrete findings, figures, and real-world impacts from the story—never use vague filler like "tracks rapid environmental changes" or "poses a clear danger." Ground systemic critique in facts, policy, and accountability; avoid slogans or preaching.
-       - `broll_query`: 2-3 concrete visual scene keywords for stock B-roll footage (e.g. "arctic glacier sea ice", "smokestack air pollution", "rainforest fire smoke", "monsoon flood city"). Never use abstract words like "evidence", "research", or "years".
+       - `broll_query`: 2-3 concrete outdoor scene keywords for stock B-roll footage (e.g. "arctic glacier sea ice", "factory smokestack pollution", "rainforest wildfire smoke", "monsoon rain street flood", "dry cracked drought soil"). Never use abstract or ambiguous words like "humid", "heat", "evidence", "research", or "years".
     2. Select `key_stat` — whichever single climate metric or data point is MOST SIGNIFICANT today globally (it does NOT need to come from the 5 digest stories; it may come from broader today's climate headlines or verified telemetry). Do NOT pick atmospheric CO2 ppm, ocean surface temperature anomaly, Arctic sea ice extent, or sea level rise, as those already appear in the live telemetry grid below:
        - `number`: Short bold figure (e.g. "4x", "426.8 ppm", "+1.52 C", "30%", "$7B")
        - `description`: 1 crisp sentence explaining why it matters (<= 18 words)
@@ -252,8 +252,16 @@ def _fetch_pixabay_broll(query: str, api_key: str, max_items: int = 2) -> list[s
         )
         if not r.ok:
             return []
+        bad_tags = (
+            "cooking", "kitchen", "pot", "food", "coffee", "tea", "soup",
+            "candle", "fireworks", "new year", "party", "confetti", "celebration",
+            "campfire", "fireplace", "bbq", "grill",
+        )
         clips = []
         for hit in r.json().get("hits", []):
+            tags_low = (hit.get("tags") or "").lower()
+            if any(bt in tags_low for bt in bad_tags):
+                continue
             vids = hit.get("videos") or {}
             chosen = vids.get("medium") or vids.get("small") or vids.get("large") or {}
             url = chosen.get("url")
@@ -502,9 +510,11 @@ def write_script():
         src_name = orig.get("source_name", "Unknown")
         t_start, t_end = time_slots[idx]
 
+        broll_q = orig.get("broll_query", "")
         md_lines.extend([
             f"## [{t_start} - {t_end}] Story {idx + 1}: {headline}",
-            f"*Source: {src_name}*",
+            f"*Source: {src_name}  |  Visuals: {len(story_images[idx])}"
+            + (f"  |  B-Roll: {broll_q}*" if broll_q else "*"),
             "",
             vo_text,
             "",

@@ -12,18 +12,18 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageFilter
 #  E1-C Colour Palette (Escher Woodcut + Pop)
 # ─────────────────────────────────────────────
 PALETTE = {
-    "bg": (247, 244, 236),           # #F7F4EC Warm Ivory Paper
+    "bg": (218, 210, 194),           # #DAD2C2 Warm Parchment Paper (contrast for Shorts UI)
     "surface": (255, 254, 251),      # #FFFEFB Bright Paper Matting
-    "mat": (235, 229, 216),          # #EBE5D8 Warm Stone Mat / Masthead Wash
+    "mat": (204, 195, 178),          # #CCC3B2 Warm Stone Mat / Masthead Wash
     "ink": (30, 26, 21),             # #1E1A15 Woodcut Espresso Ink
-    "muted": (94, 86, 76),           # #5E564C Earthy Umber Grey
+    "muted": (78, 71, 62),           # #4E473E Earthy Umber Grey
     "accent": (188, 96, 36),         # #BC6024 Burnt Copper
     "accent_text": (255, 253, 249),  # #FFFDF9 Crisp Off-White
     "highlight": (62, 116, 92),      # #3E745C Puddle Reflection Sage
-    "tag_bg": (221, 231, 224),       # #DDE7E0 Soft Sage Mist
+    "tag_bg": (232, 239, 234),       # #E8EFEA Soft Sage Mist
     "sub_bg": (45, 78, 63, 245),     # #2D4E3F Deep Forest-Sage Caption Card
     "sub_text": (248, 246, 240),     # #F8F6F0 Warm Cream Text
-    "header_wash": (235, 229, 216),  # #EBE5D8 Masthead Band
+    "header_wash": (204, 195, 178),  # #CCC3B2 Masthead Band
 }
 
 # ─────────────────────────────────────────────

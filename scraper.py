@@ -60,7 +60,7 @@ def canonicalize_url(url: str) -> str:
     if not url:
         return ""
     parsed = urlparse(url.strip())
-    drop_prefixes = ("utm_", "fbclid", "gclid", "mc_", "ref", "ocid")
+    drop_prefixes = ("utm_", "fbclid", "gclid", "mc_", "ref", "ocid", "at_")
     kept_qs = [
         (k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=False)
         if not k.lower().startswith(drop_prefixes)

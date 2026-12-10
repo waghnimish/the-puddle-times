@@ -21,6 +21,8 @@ shortlist.json
 seen_urls.json
 feedback.json
 script_feedback.json
+client_secrets.json
+youtube_token.json
 script.md
 script_meta.json
 audio_manifest.json
@@ -37,3 +39,4 @@ assets/branding/ripple_cycle/
 assets/branding/switchover_frames/
 assets/branding/*.wav
 assets/branding/*.mp4
+assets/branding/*.png

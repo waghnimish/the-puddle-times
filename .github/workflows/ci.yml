@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python & sync dependencies
+        run: uv sync --locked
+
+      - name: Ruff lint (syntax & bug checks)
+        uses: astral-sh/ruff-action@v3
+        with:
+          args: "check --select E9,F63,F7,F82 ."
+
+      - name: Bytecode compile check
+        run: uv run python -m compileall -q -x '\.venv' .
+
+      - name: Run offline unit tests
+        run: uv run python -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Secret hygiene check
+        run: |
+          if git ls-files | grep -E '^(\.env|client_secrets\.json|youtube_token\.json)$'; then
+            echo "ERROR: Secret file tracked in git!"
+            exit 1
+          fi
