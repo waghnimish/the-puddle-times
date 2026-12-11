@@ -2,9 +2,10 @@ import json
 import tempfile
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import publish
+import r2_sync
 
 
 class TestStage4Formatting(unittest.TestCase):
@@ -65,6 +66,54 @@ class TestStage4Formatting(unittest.TestCase):
         fb_caption = info["fb_caption"]
         self.assertIn("first comment", fb_caption)
         self.assertNotIn("https://", fb_caption)
+
+    def test_r2_sync_upload_and_cleanup_with_mocked_client(self):
+        mock_client = MagicMock()
+        mock_client.generate_presigned_url.return_value = "https://presigned.example.com/put"
+        paginator = MagicMock()
+        paginator.paginate.return_value = [{"Contents": [{"Key": "daily/old.mp4"}]}]
+        mock_client.get_paginator.return_value = paginator
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            f = Path(tmpdir) / "video.mp4"
+            f.write_bytes(b"123")
+            with (
+                patch("r2_sync._get_r2_client", return_value=(mock_client, "my-bucket", "https://cdn.example.com")),
+                patch("r2_sync.requests.put") as mock_put,
+            ):
+                mock_put.return_value.raise_for_status.return_value = None
+                url = r2_sync.upload_file_to_r2(f, "daily/video.mp4", content_type="video/mp4")
+                self.assertEqual(url, "https://cdn.example.com/daily/video.mp4")
+
+                deleted = r2_sync.cleanup_daily()
+                self.assertEqual(deleted, 1)
+                mock_client.delete_objects.assert_called_once()
+
+    def test_upload_facebook_posts_video_and_first_comment(self):
+        meta_info = {
+            "title": "Test Title #Shorts",
+            "description": "Full bibliography",
+            "fb_caption": "Short FB caption",
+        }
+        accounts_resp = MagicMock()
+        accounts_resp.json.return_value = {
+            "data": [{"id": "page123", "name": "The Puddle Times", "access_token": "ptok"}]
+        }
+        post_resp = MagicMock()
+        post_resp.json.return_value = {"id": "vid456"}
+        comment_resp = MagicMock()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vid = Path(tmpdir) / "digest.mp4"
+            vid.write_bytes(b"mp4")
+            with (
+                patch.dict("os.environ", {"META_ACCESS_TOKEN": "tok"}),
+                patch("publish.requests.get", return_value=accounts_resp),
+                patch("publish.requests.post", side_effect=[post_resp, comment_resp]) as mock_post,
+            ):
+                fb_id = publish.upload_facebook(vid, meta_info, video_url="https://cdn.example.com/digest.mp4")
+                self.assertEqual(fb_id, "vid456")
+                self.assertEqual(mock_post.call_count, 2)
 
 
 if __name__ == "__main__":

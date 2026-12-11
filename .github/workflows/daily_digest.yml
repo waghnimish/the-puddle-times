@@ -45,9 +45,12 @@ jobs:
         run: uv sync --locked
 
       - name: Restore YouTube OAuth credentials
+        env:
+          YOUTUBE_CLIENT_SECRETS_JSON: ${{ secrets.YOUTUBE_CLIENT_SECRETS_JSON }}
+          YOUTUBE_TOKEN_JSON: ${{ secrets.YOUTUBE_TOKEN_JSON }}
         run: |
-          echo '${{ secrets.YOUTUBE_CLIENT_SECRETS_JSON }}' > client_secrets.json
-          echo '${{ secrets.YOUTUBE_TOKEN_JSON }}' > youtube_token.json
+          printf '%s' "$YOUTUBE_CLIENT_SECRETS_JSON" > client_secrets.json
+          printf '%s' "$YOUTUBE_TOKEN_JSON" > youtube_token.json
 
       - name: Pull branding & RL state from Cloudflare R2
         run: uv run python r2_sync.py --pull-branding --pull-state
