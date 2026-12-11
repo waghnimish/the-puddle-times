@@ -146,6 +146,75 @@ class TestTelegramGate(unittest.TestCase):
             self.assertEqual(len(saved), 1)
             self.assertEqual(saved[0]["title"], "Story One")
 
+    def test_tg_helpers_and_main_dispatch(self):
+        with (
+            patch.dict("os.environ", {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "123", "TELEGRAM_WEBHOOK_URL": "https://w.dev"}),
+            patch("telegram_gate.requests.post") as mock_post,
+        ):
+            mock_post.return_value.json.return_value = {"ok": True, "result": {}}
+            mock_post.return_value.raise_for_status.return_value = None
+            tok, cid, wh = telegram_gate._tg_config()
+            self.assertEqual((tok, cid, wh), ("tok", "123", "https://w.dev"))
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                vp = Path(tmpdir) / "v.mp4"
+                vp.write_bytes(b"mp4")
+                telegram_gate.send_video(tok, cid, vp, "cap")
+            self.assertEqual(mock_post.call_count, 1)
+
+        with (
+            patch.dict("os.environ", {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "123", "TELEGRAM_WEBHOOK_URL": "https://w.dev"}),
+            patch("telegram_gate.restore_webhook") as mock_rw,
+            patch("sys.argv", ["telegram_gate.py", "--restore-webhook"]),
+        ):
+            telegram_gate.main()
+            mock_rw.assert_called_once()
+
+        with (
+            patch.dict("os.environ", {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "123"}),
+            patch("telegram_gate.run_gate1_telegram", side_effect=TimeoutError("timed out")),
+            patch("telegram_gate.send_text") as mock_send,
+            patch("sys.argv", ["telegram_gate.py", "--gate", "1"]),
+        ):
+            with self.assertRaises(SystemExit):
+                telegram_gate.main()
+            mock_send.assert_called_once()
+
+    def test_gate1_v_and_gate2_regen_and_cancel_paths(self):
+        candidates = {
+            "candidates": [
+                {"title": "Story One", "url": "https://example.com/1", "source_name": "NPR", "pillar_label": "Earth", "score": 85, "content": "Body text"},
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            cand_path = tmp / "candidates.json"
+            cand_path.write_text(json.dumps(candidates), encoding="utf-8")
+            script_path = tmp / "script.md"
+            script_path.write_text("## [0:05 - 0:24] Story 1: T\n*Source: NPR*\n\nOld.\n\n---\n", encoding="utf-8")
+            with (
+                patch.object(telegram_gate, "CANDIDATES_FILE", cand_path),
+                patch.object(telegram_gate, "SCRIPT_FILE", script_path),
+                patch("telegram_gate.load_feedback_store", return_value={"feedback": [], "approved_sessions": [], "bandit": {"n_decisions": 0}, "prototypes": {}}),
+                patch("telegram_gate.disable_webhook_for_polling", return_value=0),
+                patch("telegram_gate.send_text") as mock_send,
+                patch("telegram_gate.poll_reply", side_effect=[("v 1", 1), ("q", 2)]),
+            ):
+                with self.assertRaises(SystemExit):
+                    telegram_gate.run_gate1_telegram("tok", "123", 1)
+                self.assertTrue(any("Body text" in str(c) for c in mock_send.call_args_list))
+
+            with (
+                patch.object(telegram_gate, "SCRIPT_FILE", script_path),
+                patch("telegram_gate.disable_webhook_for_polling", return_value=0),
+                patch("telegram_gate.send_text"),
+                patch("telegram_gate.subprocess.run") as mock_sub,
+                patch("telegram_gate.poll_reply", side_effect=[("regen", 1), ("q", 2)]),
+            ):
+                with self.assertRaises(SystemExit):
+                    telegram_gate.run_gate2_telegram("tok", "123", 1)
+                mock_sub.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

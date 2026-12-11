@@ -115,6 +115,56 @@ class TestStage4Formatting(unittest.TestCase):
                 self.assertEqual(fb_id, "vid456")
                 self.assertEqual(mock_post.call_count, 2)
 
+    def test_r2_sync_state_and_branding_with_mocks(self):
+        mock_client = MagicMock()
+        paginator = MagicMock()
+        paginator.paginate.return_value = [{"Contents": [{"Key": "branding/intro.mp4"}]}]
+        mock_client.get_paginator.return_value = paginator
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            bdir = tmp / "branding"
+            bdir.mkdir()
+            (bdir / "intro.mp4").write_bytes(b"mp4")
+            state_file = tmp / "feedback.json"
+            state_file.write_text("{}", encoding="utf-8")
+
+            with (
+                patch.object(r2_sync, "BRANDING_DIR", bdir),
+                patch.object(r2_sync, "STATE_FILES", [str(state_file)]),
+                patch("r2_sync._get_r2_client", return_value=(mock_client, "bkt", "https://cdn.dev")),
+                patch("r2_sync.upload_file_to_r2", return_value="https://cdn.dev/x") as mock_up,
+            ):
+                self.assertEqual(r2_sync.push_branding(), 1)
+                self.assertEqual(r2_sync.pull_branding(), 1)
+                self.assertEqual(r2_sync.push_state(), 1)
+                self.assertEqual(r2_sync.pull_state(), 1)
+                self.assertEqual(mock_up.call_count, 2)
+
+    def test_upload_instagram_with_mocks(self):
+        meta_info = {"ig_caption": "Short IG caption", "description": "Full bibliography"}
+        accounts_resp = MagicMock()
+        accounts_resp.json.return_value = {"data": [{"id": "p1", "instagram_business_account": {"id": "ig1"}}]}
+        container_resp = MagicMock()
+        container_resp.json.return_value = {"id": "c1"}
+        status_resp = MagicMock()
+        status_resp.json.return_value = {"status_code": "FINISHED"}
+        pub_resp = MagicMock()
+        pub_resp.json.return_value = {"id": "ig_media_99"}
+        comment_resp = MagicMock()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vid = Path(tmpdir) / "digest.mp4"
+            vid.write_bytes(b"mp4")
+            with (
+                patch.dict("os.environ", {"META_ACCESS_TOKEN": "tok"}),
+                patch("publish.upload_file_to_r2", return_value="https://cdn.dev/digest.mp4"),
+                patch("publish.requests.get", side_effect=[accounts_resp, status_resp]),
+                patch("publish.requests.post", side_effect=[container_resp, pub_resp, comment_resp]),
+            ):
+                media_id = publish.upload_instagram(vid, meta_info)
+                self.assertEqual(media_id, "ig_media_99")
+
 
 if __name__ == "__main__":
     unittest.main()
