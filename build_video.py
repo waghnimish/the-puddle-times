@@ -75,28 +75,33 @@ def _is_video_url(url: str) -> bool:
 
 
 def download_valid_media(url: str, dest_base: Path) -> Path | None:
-    """Download an image (>= 300x200) or video clip and return its saved Path, or None."""
-    try:
-        resp = requests.get(url, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
-        resp.raise_for_status()
-        ctype = resp.headers.get("content-type", "").lower()
-        if _is_video_url(url) or "video/" in ctype:
-            dest = dest_base.with_suffix(".mp4")
-            dest.write_bytes(resp.content)
-            if get_audio_duration(dest) > 0.5:
-                return dest
-            return None
-        dest = dest_base.with_suffix(".jpg")
-        dest.write_bytes(resp.content)
-        with Image.open(dest) as im:
-            w, h = im.size
-            if w < 300 or h < 200:
-                logger.info(f"  Skipping tiny image ({w}x{h}): {url[:60]}")
+    """Download an image (>= 300x200) or video clip with retries and return its saved Path, or None."""
+    import time
+    for attempt in range(3):
+        try:
+            resp = requests.get(url, timeout=25, headers={"User-Agent": "Mozilla/5.0"})
+            resp.raise_for_status()
+            ctype = resp.headers.get("content-type", "").lower()
+            if _is_video_url(url) or "video/" in ctype:
+                dest = dest_base.with_suffix(".mp4")
+                dest.write_bytes(resp.content)
+                if get_audio_duration(dest) > 0.5:
+                    return dest
                 return None
-        return dest
-    except Exception as e:
-        logger.warning(f"  Failed to download {url[:60]}: {e}")
-        return None
+            dest = dest_base.with_suffix(".jpg")
+            dest.write_bytes(resp.content)
+            with Image.open(dest) as im:
+                w, h = im.size
+                if w < 300 or h < 200:
+                    logger.info(f"  Skipping tiny image ({w}x{h}): {url[:60]}")
+                    return None
+            return dest
+        except Exception as e:
+            if attempt < 2:
+                time.sleep(2 * (attempt + 1))
+                continue
+            logger.warning(f"  Failed to download {url[:60]}: {e}")
+    return None
 
 
 def split_subtitle_chunks(text: str, words_per_chunk: int = 11) -> list[str]:
@@ -429,7 +434,21 @@ def build_final_video():
                 downloaded_temps.append(saved)
 
         if not story_img_paths:
-            # Fallback to local puddle_motif.png
+            # Last-resort Wikimedia Commons lookup before falling back to Escher motif
+            try:
+                from research_script import _fetch_wikimedia_images
+                wiki_query = meta_s.get("broll_query") or headline
+                for w_idx, w_url in enumerate(_fetch_wikimedia_images(wiki_query, max_items=3)):
+                    dest_base = OUTPUT_DIR / f"temp_wiki_{s_num:02d}_{w_idx}"
+                    saved = download_valid_media(w_url, dest_base)
+                    if saved is not None:
+                        story_img_paths.append(saved)
+                        downloaded_temps.append(saved)
+            except Exception as we:
+                logger.warning(f"  Wikimedia fallback failed for Story {s_num}: {we}")
+
+        if not story_img_paths:
+            # Final fallback to local puddle_motif.png
             story_img_paths = [ESCHER_PATH]
 
         story_clip = OUTPUT_DIR / f"temp_story_{s_num:02d}.mp4"
