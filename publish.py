@@ -25,7 +25,7 @@ import requests
 from dotenv import load_dotenv
 
 from r2_sync import cleanup_daily, upload_file_to_r2
-from scraper import canonicalize_url
+from scraper import canonicalize_url, load_seen_urls, save_seen_urls
 
 logging.basicConfig(
     level=logging.INFO,
@@ -399,6 +399,13 @@ def main() -> None:
             cleanup_daily()
         except Exception as ce:
             logger.warning(f"Could not clean up temporary R2 daily/ videos: {ce}")
+
+    # Mark published story URLs as seen only after a real publish succeeds
+    meta_stories = json.loads(META_FILE.read_text(encoding="utf-8")).get("stories", []) if META_FILE.exists() else []
+    pub_urls = [s["url"] for s in meta_stories if s.get("url")]
+    if pub_urls:
+        save_seen_urls(load_seen_urls(), pub_urls)
+        logger.info(f"Marked {len(pub_urls)} published story URL(s) as seen.")
     if args.target == "postiz":
         upload_postiz(VIDEO_FILE, meta_info)
 

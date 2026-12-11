@@ -134,8 +134,6 @@ class TestTelegramGate(unittest.TestCase):
                 patch("telegram_gate.load_feedback_store", return_value={"feedback": [], "approved_sessions": [], "bandit": {"n_decisions": 0}, "prototypes": {}}),
                 patch("telegram_gate.save_feedback_store"),
                 patch("telegram_gate.append_feedback"),
-                patch("telegram_gate.load_seen_urls", return_value={}),
-                patch("telegram_gate.save_seen_urls"),
                 patch("telegram_gate.disable_webhook_for_polling", return_value=0),
                 patch("telegram_gate.send_text"),
                 patch("telegram_gate.poll_reply", side_effect=[("x 2: noise", 1), ("1", 2)]),

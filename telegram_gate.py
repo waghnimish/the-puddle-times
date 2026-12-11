@@ -31,7 +31,6 @@ from gate1 import (
     load_feedback_store,
     save_feedback_store,
 )
-from scraper import load_seen_urls, save_seen_urls
 
 logging.basicConfig(
     level=logging.INFO,
@@ -250,7 +249,6 @@ def run_gate1_telegram(token: str, chat_id: str, timeout_minutes: int) -> None:
     })
     save_feedback_store(store)
     Path("shortlist.json").write_text(json.dumps(approved, indent=2, ensure_ascii=False), encoding="utf-8")
-    save_seen_urls(load_seen_urls(), [a["url"] for a in candidates if a.get("url")])
     send_text(token, chat_id, f"✅ Gate 1 saved ({len(approved)} stories). Generating script...")
 
 
