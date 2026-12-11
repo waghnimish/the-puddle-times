@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import publish
 import r2_sync
+from design_system import load_font
 
 
 class TestStage4Formatting(unittest.TestCase):
@@ -164,6 +165,18 @@ class TestStage4Formatting(unittest.TestCase):
             ):
                 media_id = publish.upload_instagram(vid, meta_info)
                 self.assertEqual(media_id, "ig_media_99")
+
+    def test_design_system_load_font_prefers_bundled_r2_fonts(self):
+        font_file = Path("assets/branding/fonts/Charter.ttc")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_dir = Path(tmpdir) / "assets" / "branding" / "fonts"
+            fake_dir.mkdir(parents=True)
+            if font_file.exists():
+                (fake_dir / "Charter.ttc").write_bytes(font_file.read_bytes())
+                loaded = load_font("/nonexistent/Charter.ttc", 32, index=1)
+                self.assertEqual(loaded.size, 32)
+            fallback = load_font("/nonexistent/MissingFont.ttc", 24)
+            self.assertIsNotNone(fallback)
 
 
 if __name__ == "__main__":

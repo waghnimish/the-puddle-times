@@ -46,10 +46,14 @@ FPS = 25
 
 
 def load_font(path: str, size: int, index: int = 0) -> ImageFont.FreeTypeFont:
-    try:
-        return ImageFont.truetype(path, size, index=index)
-    except Exception:
-        return ImageFont.load_default()
+    bundled = Path("assets/branding/fonts") / Path(path).name
+    for candidate in (bundled, Path(path)):
+        if candidate.exists():
+            try:
+                return ImageFont.truetype(str(candidate), size, index=index)
+            except Exception:
+                continue
+    return ImageFont.load_default()
 
 
 def get_fonts() -> dict:
