@@ -5,6 +5,20 @@ on:
     # 12:30 UTC == 18:00 (6:00 PM) IST
     - cron: "30 12 * * *"
   workflow_dispatch:
+    inputs:
+      start_from:
+        description: "Stage or Gate to start from"
+        required: false
+        default: "stage1"
+        type: choice
+        options:
+          - stage1
+          - gate1
+          - stage2
+          - gate2
+          - stage3
+          - gate3
+          - stage4
 
 concurrency:
   group: daily-digest-pipeline
@@ -55,28 +69,47 @@ jobs:
       - name: Pull branding & RL state from Cloudflare R2
         run: uv run python r2_sync.py --pull-branding --pull-state
 
+      - name: Pull saved draft checkpoint from R2 (when resuming)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.start_from != 'stage1' && inputs.start_from != '' }}
+        run: uv run python r2_sync.py --pull-draft
+
       - name: Stage 1 — Ingest & score news
+        if: ${{ github.event_name == 'schedule' || inputs.start_from == 'stage1' || inputs.start_from == '' }}
         run: uv run python ingest.py
 
       - name: Gate 1 — Telegram story selection
+        if: ${{ github.event_name == 'schedule' || contains(fromJSON('["stage1","gate1",""]'), inputs.start_from) }}
         run: uv run python telegram_gate.py --gate 1
 
       - name: Stage 2 — Research & draft script
+        if: ${{ github.event_name == 'schedule' || contains(fromJSON('["stage1","gate1","stage2",""]'), inputs.start_from) }}
         run: uv run python research_script.py
 
       - name: Gate 2 — Telegram script review
+        if: ${{ github.event_name == 'schedule' || contains(fromJSON('["stage1","gate1","stage2","gate2",""]'), inputs.start_from) }}
         run: uv run python telegram_gate.py --gate 2
 
       - name: Stage 3 — Synthesize audio & render 9:16 video
+        if: ${{ github.event_name == 'schedule' || contains(fromJSON('["stage1","gate1","stage2","gate2","stage3",""]'), inputs.start_from) }}
         run: uv run python generate_audio.py && uv run python build_video.py
 
       - name: Gate 3 — Telegram video preview & publish approval
+        if: ${{ github.event_name == 'schedule' || contains(fromJSON('["stage1","gate1","stage2","gate2","stage3","gate3",""]'), inputs.start_from) }}
         run: uv run python telegram_gate.py --gate 3
 
       - name: Stage 4 — Publish to YouTube, Instagram & Facebook
+        id: publish
         run: |
           PRIVACY=$(cat output/publish_privacy.txt 2>/dev/null || echo "private")
           uv run python publish.py --target all --privacy "$PRIVACY"
+
+      - name: Save draft checkpoint to R2 if interrupted before publish
+        if: ${{ failure() || cancelled() }}
+        run: uv run python r2_sync.py --push-draft
+
+      - name: Clean up heavy draft media from R2 after publish
+        if: ${{ steps.publish.outcome == 'success' }}
+        run: uv run python r2_sync.py --cleanup-draft-media
 
       - name: Push updated RL state & clean up temporary R2 videos
         if: always()

@@ -22,7 +22,9 @@ from dotenv import load_dotenv
 logger = logging.getLogger(__name__)
 
 BRANDING_DIR = Path("assets/branding")
+AUDIO_DIR = Path("assets/audio")
 STATE_FILES = ["feedback.json", "script_feedback.json", "seen_urls.json"]
+DRAFT_FILES = ["candidates.json", "shortlist.json", "script.md", "script_meta.json", "output/daily_digest.mp4"]
 
 
 def _get_r2_client():
@@ -124,6 +126,56 @@ def pull_state() -> int:
     return count
 
 
+def push_draft() -> int:
+    """Upload latest pipeline checkpoint files to R2 under draft/ (overwrites in place)."""
+    count = 0
+    for fname in DRAFT_FILES:
+        p = Path(fname)
+        if p.exists():
+            ctype = "video/mp4" if p.suffix == ".mp4" else None
+            upload_file_to_r2(p, f"draft/{fname}", content_type=ctype)
+            count += 1
+    if AUDIO_DIR.exists():
+        for wav in sorted(AUDIO_DIR.glob("*.wav")):
+            upload_file_to_r2(wav, f"draft/audio/{wav.name}", content_type="audio/wav")
+            count += 1
+    logger.info(f"Pushed {count} draft checkpoint file(s) to R2.")
+    return count
+
+
+def pull_draft() -> int:
+    """Download latest pipeline checkpoint files from R2 draft/ if present."""
+    client, bucket, _ = _get_r2_client()
+    paginator = client.get_paginator("list_objects_v2")
+    count = 0
+    for page in paginator.paginate(Bucket=bucket, Prefix="draft/"):
+        for obj in page.get("Contents", []):
+            key = obj["Key"]
+            rel = key[len("draft/"):]
+            if not rel:
+                continue
+            dest = (AUDIO_DIR / rel[len("audio/"):]) if rel.startswith("audio/") else Path(rel)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            client.download_file(bucket, key, str(dest))
+            count += 1
+    logger.info(f"Pulled {count} draft checkpoint file(s) from R2.")
+    return count
+
+
+def cleanup_draft_media() -> int:
+    """Delete heavy draft media (MP4 + WAVs) from R2 after publishing."""
+    client, bucket, _ = _get_r2_client()
+    deleted = 0
+    for prefix in ("draft/output/", "draft/audio/"):
+        for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
+            keys = [{"Key": obj["Key"]} for obj in page.get("Contents", [])]
+            if keys:
+                client.delete_objects(Bucket=bucket, Delete={"Objects": keys})
+                deleted += len(keys)
+    logger.info(f"Cleaned up {deleted} draft media file(s) from R2.")
+    return deleted
+
+
 def cleanup_daily() -> int:
     """Delete all temporary daily/ video uploads from R2 to conserve free storage."""
     client, bucket, _ = _get_r2_client()
@@ -145,7 +197,10 @@ if __name__ == "__main__":
     parser.add_argument("--pull-branding", action="store_true")
     parser.add_argument("--push-state", action="store_true")
     parser.add_argument("--pull-state", action="store_true")
+    parser.add_argument("--push-draft", action="store_true")
+    parser.add_argument("--pull-draft", action="store_true")
     parser.add_argument("--cleanup-daily", action="store_true")
+    parser.add_argument("--cleanup-draft-media", action="store_true")
     args = parser.parse_args()
     if args.push_branding:
         push_branding()
@@ -155,5 +210,11 @@ if __name__ == "__main__":
         push_state()
     if args.pull_state:
         pull_state()
+    if args.push_draft:
+        push_draft()
+    if args.pull_draft:
+        pull_draft()
     if args.cleanup_daily:
         cleanup_daily()
+    if args.cleanup_draft_media:
+        cleanup_draft_media()

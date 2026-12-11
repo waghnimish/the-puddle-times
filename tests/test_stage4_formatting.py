@@ -178,6 +178,31 @@ class TestStage4Formatting(unittest.TestCase):
             fallback = load_font("/nonexistent/MissingFont.ttc", 24)
             self.assertIsNotNone(fallback)
 
+    def test_r2_sync_draft_checkpoint_helpers_with_mocks(self):
+        mock_client = MagicMock()
+        paginator = MagicMock()
+        paginator.paginate.return_value = [{"Contents": [{"Key": "draft/script.md"}, {"Key": "draft/audio/01.wav"}]}]
+        mock_client.get_paginator.return_value = paginator
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            script_file = tmp / "script.md"
+            script_file.write_text("# Draft", encoding="utf-8")
+            audio_dir = tmp / "audio"
+            audio_dir.mkdir()
+            (audio_dir / "01.wav").write_bytes(b"wav")
+
+            with (
+                patch.object(r2_sync, "DRAFT_FILES", [str(script_file)]),
+                patch.object(r2_sync, "AUDIO_DIR", audio_dir),
+                patch("r2_sync._get_r2_client", return_value=(mock_client, "bkt", "https://cdn.dev")),
+                patch("r2_sync.upload_file_to_r2", return_value="https://cdn.dev/x") as mock_up,
+            ):
+                self.assertEqual(r2_sync.push_draft(), 2)
+                self.assertEqual(mock_up.call_count, 2)
+                self.assertEqual(r2_sync.pull_draft(), 2)
+                self.assertEqual(r2_sync.cleanup_draft_media(), 4)
+
 
 if __name__ == "__main__":
     unittest.main()
