@@ -379,6 +379,42 @@ class TestPipelineHardening(unittest.TestCase):
             self.assertEqual(ov["description"], "Updated desc")
             self.assertEqual(ov["source"], "NOAA")
 
+    def test_generate_audio_synthesizes_with_retry_and_writes_sha256(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import MagicMock
+        import generate_audio
+
+        part = MagicMock()
+        part.inline_data.data = b"RIFF" + b"\x00" * 100
+        resp = MagicMock()
+        resp.candidates = [MagicMock(content=MagicMock(parts=[part]))]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            script_path = tmp / "script.md"
+            script_path.write_text(
+                "## [0:05 - 0:24] Story 1: Title\n*Source: NPR*\n\nFresh narration.\n\n---\n",
+                encoding="utf-8",
+            )
+            audio_dir = tmp / "audio"
+            with (
+                patch.dict("os.environ", {"GEMINI_API_KEY": "fake"}),
+                patch.object(generate_audio, "SCRIPT_FILE", script_path),
+                patch.object(generate_audio, "META_FILE", tmp / "missing_meta.json"),
+                patch.object(generate_audio, "AUDIO_DIR", audio_dir),
+                patch("generate_audio.time.sleep") as mock_sleep,
+                patch("generate_audio.genai.Client") as mock_client,
+            ):
+                mock_client.return_value.models.generate_content.side_effect = [
+                    RuntimeError("429 RESOURCE_EXHAUSTED"),
+                    resp,
+                ]
+                generate_audio.generate_audio()
+                mock_sleep.assert_called_once()
+                self.assertTrue((audio_dir / "story_01.wav").exists())
+                self.assertTrue((audio_dir / "story_01.sha256").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
