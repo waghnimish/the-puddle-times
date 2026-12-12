@@ -5,21 +5,29 @@ Stage 4: Metadata Synthesis & Multi-Platform Publisher
 Supports:
   - --dry-run          Preview title, description, tags, and <=120s video checks
   - --target youtube   Direct YouTube Shorts upload via YouTube Data API v3
+  - --target instagram Native Instagram Reels upload via Meta Graph API v21.0
+  - --target facebook  Native Facebook Reels upload via Meta Graph API v21.0 (/video_reels)
+  - --target all       Upload once to Cloudflare R2 + publish across YT, IG & FB with
+                       per-platform checkpointing (`output/publish_receipt.json`)
   - --target postiz    Unified media-center upload via self-hosted Postiz REST API
 
 Usage:
     uv run python publish.py --dry-run
     uv run python publish.py --target youtube --privacy private
+    uv run python publish.py --target all --privacy public
 """
 
 import argparse
+import hashlib
 import json
 import logging
 import os
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import requests
 from dotenv import load_dotenv
@@ -34,11 +42,19 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+IST = ZoneInfo("Asia/Kolkata")
 META_FILE = Path("script_meta.json")
+CANDIDATES_FILE = Path("candidates.json")
 VIDEO_FILE = Path("output/daily_digest.mp4")
+RENDER_META_FILE = Path("output/render_meta.json")
+RECEIPT_FILE = Path("output/publish_receipt.json")
 CLIENT_SECRETS_FILE = Path("client_secrets.json")
 YOUTUBE_TOKEN_FILE = Path("youtube_token.json")
 YOUTUBE_SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
+
+
+def now_ist() -> datetime:
+    return datetime.now(IST)
 
 
 def probe_video_duration(video_path: Path) -> float:
@@ -50,6 +66,44 @@ def probe_video_duration(video_path: Path) -> float:
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, check=True)
     return float(res.stdout.strip())
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _load_publish_receipt(video_sha: str, receipt_path: Path = RECEIPT_FILE) -> dict:
+    if receipt_path.exists():
+        try:
+            data = json.loads(receipt_path.read_text(encoding="utf-8"))
+            if data.get("video_sha256") == video_sha and isinstance(data.get("platforms"), dict):
+                return data
+        except Exception:
+            pass
+    return {"video_sha256": video_sha, "platforms": {}}
+
+
+def _save_publish_receipt(receipt: dict, receipt_path: Path = RECEIPT_FILE) -> None:
+    receipt_path.parent.mkdir(parents=True, exist_ok=True)
+    receipt_path.write_text(json.dumps(receipt, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def _resolve_thumb_offset_ms(render_meta_path: Path = RENDER_META_FILE) -> int:
+    """Return Instagram Reels cover frame offset in ms (6000ms normal, 1000ms cold-open)."""
+    if render_meta_path.exists():
+        try:
+            rm = json.loads(render_meta_path.read_text(encoding="utf-8"))
+            if "thumb_offset_ms" in rm:
+                return int(rm["thumb_offset_ms"])
+            if rm.get("cold_open"):
+                return 1000
+        except Exception:
+            pass
+    return 6000
 
 
 def build_metadata(meta_path: Path = META_FILE, video_path: Path = VIDEO_FILE) -> dict:
@@ -67,7 +121,7 @@ def build_metadata(meta_path: Path = META_FILE, video_path: Path = VIDEO_FILE) -
     key_stat = meta.get("key_stat", {})
     baselines = meta.get("baselines", {})
 
-    date_str = datetime.now().strftime("%d %b")
+    date_str = now_ist().strftime("%d %b")
     lead_hl = stories[0]["headline"] if stories else "Daily Climate Digest"
     prefix = f"The Puddle Times · {date_str} | "
     max_body = 72 - len(" #Shorts")
@@ -122,7 +176,7 @@ def build_metadata(meta_path: Path = META_FILE, video_path: Path = VIDEO_FILE) -
     fb_caption = (
         f"The Puddle Times · {date_str} — 120s Daily Climate & Ecology Digest.\n"
         "Sources, links & credits in the first comment.\n\n"
-        "#ThePuddleTimes #ClimateNews #Ecology #Environment"
+        "#ThePuddleTimes #ClimateNews #Ecology #Environment #Reels"
     )
 
     return {
@@ -132,6 +186,7 @@ def build_metadata(meta_path: Path = META_FILE, video_path: Path = VIDEO_FILE) -
         "fb_caption": fb_caption,
         "tags": ["The Puddle Times", "Climate News", "Ecology", "Daily News", "Environment", "Shorts"],
         "duration": duration,
+        "thumb_offset_ms": _resolve_thumb_offset_ms(),
     }
 
 
@@ -191,13 +246,11 @@ def upload_youtube(video_path: Path, meta_info: dict, privacy: str = "private") 
     return url
 
 
-def upload_instagram(video_path: Path, meta_info: dict) -> str:
+def upload_instagram(video_path: Path, meta_info: dict, video_url: str | None = None) -> str:
     """
-    Upload daily_digest.mp4 to Cloudflare R2 for a public HTTPS URL, then
-    publish as an Instagram Reel via Meta Graph API (v21.0).
+    Publish daily_digest.mp4 as an Instagram Reel via Meta Graph API (v21.0)
+    with `thumb_offset` set to Story 1's visual card so the profile grid stays varied.
     """
-    import time
-
     token = os.getenv("META_ACCESS_TOKEN", "").strip()
     if not token:
         logger.error("META_ACCESS_TOKEN not set in .env.")
@@ -221,18 +274,21 @@ def upload_instagram(video_path: Path, meta_info: dict) -> str:
         logger.error("No linked instagram_business_account found for META_ACCESS_TOKEN.")
         sys.exit(1)
 
-    r2_key = f"daily/daily_digest_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4"
-    logger.info("Uploading MP4 to Cloudflare R2 for Instagram Reels public URL...")
-    video_url = upload_file_to_r2(video_path, r2_key, content_type="video/mp4")
-    logger.info(f"  ✓ R2 public URL ready: {video_url}")
+    if not video_url:
+        r2_key = f"daily/daily_digest_{now_ist().strftime('%Y%m%d_%H%M%S')}.mp4"
+        logger.info("Uploading MP4 to Cloudflare R2 for Instagram Reels public URL...")
+        video_url = upload_file_to_r2(video_path, r2_key, content_type="video/mp4")
+        logger.info(f"  ✓ R2 public URL ready: {video_url}")
 
-    caption = meta_info.get("ig_caption") or meta_info["title"]
+    caption = meta_info.get("ig_caption") or meta_info.get("title", "")
+    thumb_offset = int(meta_info.get("thumb_offset_ms", _resolve_thumb_offset_ms()))
     create_resp = requests.post(
         f"{graph}/{ig_user_id}/media",
         data={
             "media_type": "REELS",
             "video_url": video_url,
             "caption": caption[:2200],
+            "thumb_offset": str(thumb_offset),
             "share_to_feed": "true",
             "access_token": token,
         },
@@ -240,7 +296,7 @@ def upload_instagram(video_path: Path, meta_info: dict) -> str:
     )
     create_resp.raise_for_status()
     creation_id = create_resp.json()["id"]
-    logger.info(f"  ✓ IG container created ({creation_id}); waiting for Meta processing...")
+    logger.info(f"  ✓ IG container created ({creation_id}, thumb_offset={thumb_offset}ms); waiting for Meta processing...")
 
     for _ in range(36):
         st = requests.get(
@@ -282,7 +338,10 @@ def upload_instagram(video_path: Path, meta_info: dict) -> str:
 
 
 def upload_facebook(video_path: Path, meta_info: dict, video_url: str | None = None) -> str:
-    """Publish daily_digest.mp4 to the linked Facebook Page via Meta Graph API (v21.0)."""
+    """
+    Publish daily_digest.mp4 as a native Facebook Reel via Meta Graph API v21.0
+    (`/{page_id}/video_reels` 3-step hosted-URL flow).
+    """
     token = os.getenv("META_ACCESS_TOKEN", "").strip()
     if not token:
         logger.error("META_ACCESS_TOKEN not set in .env.")
@@ -305,27 +364,51 @@ def upload_facebook(video_path: Path, meta_info: dict, video_url: str | None = N
     page_token = page["access_token"]
 
     if not video_url:
-        r2_key = f"daily/daily_digest_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4"
-        logger.info("Uploading MP4 to Cloudflare R2 for Facebook Page video URL...")
+        r2_key = f"daily/daily_digest_{now_ist().strftime('%Y%m%d_%H%M%S')}.mp4"
+        logger.info("Uploading MP4 to Cloudflare R2 for Facebook Reels public URL...")
         video_url = upload_file_to_r2(video_path, r2_key, content_type="video/mp4")
 
-    resp = requests.post(
-        f"{graph}/{page_id}/videos",
-        data={
+    # Step 1: Initialize native Facebook Reels upload session
+    start_resp = requests.post(
+        f"{graph}/{page_id}/video_reels",
+        data={"upload_phase": "start", "access_token": page_token},
+        timeout=30,
+    )
+    start_resp.raise_for_status()
+    start_json = start_resp.json()
+    fb_video_id = start_json["video_id"]
+    upload_url = start_json.get("upload_url") or f"https://rupload.facebook.com/video-upload/v21.0/{fb_video_id}"
+
+    # Step 2: Instruct Meta rupload server to pull MP4 directly from R2 URL
+    rupload_resp = requests.post(
+        upload_url,
+        headers={
+            "Authorization": f"OAuth {page_token}",
             "file_url": video_url,
+        },
+        timeout=90,
+    )
+    rupload_resp.raise_for_status()
+
+    # Step 3: Finalize & publish the Facebook Reel
+    finish_resp = requests.post(
+        f"{graph}/{page_id}/video_reels",
+        data={
+            "upload_phase": "finish",
+            "video_id": fb_video_id,
+            "video_state": "PUBLISHED",
             "title": meta_info["title"].replace(" #Shorts", ""),
             "description": meta_info["fb_caption"],
             "access_token": page_token,
         },
         timeout=60,
     )
-    resp.raise_for_status()
-    fb_id = resp.json()["id"]
-    logger.info(f"✅ Published to Facebook Page '{page.get('name')}' (video_id={fb_id})")
+    finish_resp.raise_for_status()
+    logger.info(f"✅ Published native Facebook Reel to '{page.get('name')}' (video_id={fb_video_id})")
 
     try:
         requests.post(
-            f"{graph}/{fb_id}/comments",
+            f"{graph}/{fb_video_id}/comments",
             data={"message": meta_info["description"], "access_token": page_token},
             timeout=20,
         ).raise_for_status()
@@ -333,7 +416,40 @@ def upload_facebook(video_path: Path, meta_info: dict, video_url: str | None = N
     except Exception as ce:
         logger.warning(f"  Could not post Facebook first comment: {ce}")
 
-    return fb_id
+    return fb_video_id
+
+
+def retire_reviewed_urls(
+    candidates_path: Path = CANDIDATES_FILE,
+    meta_path: Path = META_FILE,
+) -> int:
+    """
+    Mark ALL reviewed Gate 1 candidate URLs (both approved and skipped/bad-fit)
+    plus published story URLs as seen in seen_urls.json strictly after publish succeeds.
+    """
+    urls_to_retire: list[str] = []
+    if candidates_path.exists():
+        try:
+            c_data = json.loads(candidates_path.read_text(encoding="utf-8"))
+            for item in c_data.get("candidates", []):
+                if item.get("url"):
+                    urls_to_retire.append(item["url"])
+        except Exception:
+            pass
+    if meta_path.exists():
+        try:
+            m_data = json.loads(meta_path.read_text(encoding="utf-8"))
+            for item in m_data.get("stories", []):
+                if item.get("url"):
+                    urls_to_retire.append(item["url"])
+        except Exception:
+            pass
+
+    unique_urls = list(dict.fromkeys(urls_to_retire))
+    if unique_urls:
+        save_seen_urls(load_seen_urls(), unique_urls)
+        logger.info(f"Marked {len(unique_urls)} reviewed/published candidate URL(s) as seen.")
+    return len(unique_urls)
 
 
 def upload_postiz(video_path: Path, meta_info: dict) -> dict:
@@ -352,7 +468,7 @@ def upload_postiz(video_path: Path, meta_info: dict) -> dict:
 
     payload = {
         "type": "draft",
-        "date": datetime.now().isoformat(),
+        "date": now_ist().isoformat(),
         "shortLink": False,
         "tags": [],
         "posts": [{
@@ -380,34 +496,66 @@ def main() -> None:
     meta_info = build_metadata()
     if args.dry_run:
         print("=" * 64)
-        print(f"VIDEO   : {VIDEO_FILE} ({meta_info['duration']:.2f}s / 120.0s)")
-        print(f"TITLE   : {meta_info['title']}")
-        print(f"TAGS    : {', '.join(meta_info['tags'])}")
+        print(f"VIDEO        : {VIDEO_FILE} ({meta_info['duration']:.2f}s / 120.0s)")
+        print(f"THUMB OFFSET : {meta_info['thumb_offset_ms']}ms")
+        print(f"TITLE        : {meta_info['title']}")
+        print(f"TAGS         : {', '.join(meta_info['tags'])}")
         print("-" * 64)
         print(meta_info["description"])
         print("=" * 64)
         return
 
-    if args.target in ("youtube", "all"):
-        upload_youtube(VIDEO_FILE, meta_info, privacy=args.privacy)
-    if args.target in ("instagram", "all"):
-        upload_instagram(VIDEO_FILE, meta_info)
-    if args.target in ("facebook", "all"):
-        upload_facebook(VIDEO_FILE, meta_info)
-    if args.target in ("instagram", "facebook", "all"):
+    if args.target == "postiz":
+        upload_postiz(VIDEO_FILE, meta_info)
+        retire_reviewed_urls()
+        return
+
+    video_sha = _file_sha256(VIDEO_FILE)
+    receipt = _load_publish_receipt(video_sha)
+    done = receipt["platforms"]
+
+    want_yt = args.target in ("youtube", "all")
+    want_ig = args.target in ("instagram", "all")
+    want_fb = args.target in ("facebook", "all")
+
+    if want_yt:
+        if done.get("youtube"):
+            logger.info(f"⏭️  Skipping YouTube (already published in receipt: {done['youtube']})")
+        else:
+            done["youtube"] = upload_youtube(VIDEO_FILE, meta_info, privacy=args.privacy)
+            _save_publish_receipt(receipt)
+
+    # Share a single Cloudflare R2 upload across Instagram & Facebook Reels
+    shared_r2_url: str | None = None
+    need_r2 = (want_ig and not done.get("instagram")) or (want_fb and not done.get("facebook"))
+    if need_r2:
+        r2_key = f"daily/daily_digest_{now_ist().strftime('%Y%m%d_%H%M%S')}.mp4"
+        logger.info("Uploading MP4 once to Cloudflare R2 for Meta Reels publishing...")
+        shared_r2_url = upload_file_to_r2(VIDEO_FILE, r2_key, content_type="video/mp4")
+        logger.info(f"  ✓ Shared R2 public URL ready: {shared_r2_url}")
+
+    if want_ig:
+        if done.get("instagram"):
+            logger.info(f"⏭️  Skipping Instagram (already published in receipt: {done['instagram']})")
+        else:
+            done["instagram"] = upload_instagram(VIDEO_FILE, meta_info, video_url=shared_r2_url)
+            _save_publish_receipt(receipt)
+
+    if want_fb:
+        if done.get("facebook"):
+            logger.info(f"⏭️  Skipping Facebook (already published in receipt: {done['facebook']})")
+        else:
+            done["facebook"] = upload_facebook(VIDEO_FILE, meta_info, video_url=shared_r2_url)
+            _save_publish_receipt(receipt)
+
+    if want_ig or want_fb:
         try:
             cleanup_daily()
         except Exception as ce:
             logger.warning(f"Could not clean up temporary R2 daily/ videos: {ce}")
 
-    # Mark published story URLs as seen only after a real publish succeeds
-    meta_stories = json.loads(META_FILE.read_text(encoding="utf-8")).get("stories", []) if META_FILE.exists() else []
-    pub_urls = [s["url"] for s in meta_stories if s.get("url")]
-    if pub_urls:
-        save_seen_urls(load_seen_urls(), pub_urls)
-        logger.info(f"Marked {len(pub_urls)} published story URL(s) as seen.")
-    if args.target == "postiz":
-        upload_postiz(VIDEO_FILE, meta_info)
+    # Retire all reviewed Gate 1 candidates + published story URLs strictly after publish succeeds
+    retire_reviewed_urls()
 
 
 if __name__ == "__main__":

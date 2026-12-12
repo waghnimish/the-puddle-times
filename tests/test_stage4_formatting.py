@@ -67,6 +67,7 @@ class TestStage4Formatting(unittest.TestCase):
         fb_caption = info["fb_caption"]
         self.assertIn("first comment", fb_caption)
         self.assertNotIn("https://", fb_caption)
+        self.assertIn("thumb_offset_ms", info)
 
     def test_r2_sync_upload_and_cleanup_with_mocked_client(self):
         mock_client = MagicMock()
@@ -90,7 +91,7 @@ class TestStage4Formatting(unittest.TestCase):
                 self.assertEqual(deleted, 1)
                 mock_client.delete_objects.assert_called_once()
 
-    def test_upload_facebook_posts_video_and_first_comment(self):
+    def test_upload_facebook_posts_native_reel_and_first_comment(self):
         meta_info = {
             "title": "Test Title #Shorts",
             "description": "Full bibliography",
@@ -100,8 +101,14 @@ class TestStage4Formatting(unittest.TestCase):
         accounts_resp.json.return_value = {
             "data": [{"id": "page123", "name": "The Puddle Times", "access_token": "ptok"}]
         }
-        post_resp = MagicMock()
-        post_resp.json.return_value = {"id": "vid456"}
+        start_resp = MagicMock()
+        start_resp.json.return_value = {
+            "video_id": "vid456",
+            "upload_url": "https://rupload.facebook.com/video-upload/v21.0/vid456",
+        }
+        rupload_resp = MagicMock()
+        finish_resp = MagicMock()
+        finish_resp.json.return_value = {"success": True}
         comment_resp = MagicMock()
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -110,11 +117,19 @@ class TestStage4Formatting(unittest.TestCase):
             with (
                 patch.dict("os.environ", {"META_ACCESS_TOKEN": "tok"}),
                 patch("publish.requests.get", return_value=accounts_resp),
-                patch("publish.requests.post", side_effect=[post_resp, comment_resp]) as mock_post,
+                patch(
+                    "publish.requests.post",
+                    side_effect=[start_resp, rupload_resp, finish_resp, comment_resp],
+                ) as mock_post,
             ):
                 fb_id = publish.upload_facebook(vid, meta_info, video_url="https://cdn.example.com/digest.mp4")
                 self.assertEqual(fb_id, "vid456")
-                self.assertEqual(mock_post.call_count, 2)
+                self.assertEqual(mock_post.call_count, 4)
+                self.assertIn("/video_reels", mock_post.call_args_list[0].args[0])
+                self.assertEqual(
+                    mock_post.call_args_list[1].kwargs["headers"]["file_url"],
+                    "https://cdn.example.com/digest.mp4",
+                )
 
     def test_r2_sync_state_and_branding_with_mocks(self):
         mock_client = MagicMock()
@@ -142,8 +157,12 @@ class TestStage4Formatting(unittest.TestCase):
                 self.assertEqual(r2_sync.pull_state(), 1)
                 self.assertEqual(mock_up.call_count, 2)
 
-    def test_upload_instagram_with_mocks(self):
-        meta_info = {"ig_caption": "Short IG caption", "description": "Full bibliography"}
+    def test_upload_instagram_with_mocks_and_thumb_offset(self):
+        meta_info = {
+            "ig_caption": "Short IG caption",
+            "description": "Full bibliography",
+            "thumb_offset_ms": 6000,
+        }
         accounts_resp = MagicMock()
         accounts_resp.json.return_value = {"data": [{"id": "p1", "instagram_business_account": {"id": "ig1"}}]}
         container_resp = MagicMock()
@@ -159,12 +178,37 @@ class TestStage4Formatting(unittest.TestCase):
             vid.write_bytes(b"mp4")
             with (
                 patch.dict("os.environ", {"META_ACCESS_TOKEN": "tok"}),
-                patch("publish.upload_file_to_r2", return_value="https://cdn.dev/digest.mp4"),
+                patch("publish.upload_file_to_r2", return_value="https://cdn.dev/digest.mp4") as mock_r2,
                 patch("publish.requests.get", side_effect=[accounts_resp, status_resp]),
-                patch("publish.requests.post", side_effect=[container_resp, pub_resp, comment_resp]),
+                patch("publish.requests.post", side_effect=[container_resp, pub_resp, comment_resp]) as mock_post,
             ):
-                media_id = publish.upload_instagram(vid, meta_info)
+                media_id = publish.upload_instagram(vid, meta_info, video_url="https://cdn.dev/shared.mp4")
                 self.assertEqual(media_id, "ig_media_99")
+                mock_r2.assert_not_called()
+                self.assertEqual(mock_post.call_args_list[0].kwargs["data"]["thumb_offset"], "6000")
+
+    def test_retire_reviewed_urls_marks_all_candidates_and_published(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            cand_path = tmp / "candidates.json"
+            meta_path = tmp / "script_meta.json"
+            cand_path.write_text(
+                json.dumps({"candidates": [{"url": "https://a.com/1"}, {"url": "https://a.com/2"}]}),
+                encoding="utf-8",
+            )
+            meta_path.write_text(
+                json.dumps({"stories": [{"url": "https://a.com/2"}, {"url": "https://a.com/3"}]}),
+                encoding="utf-8",
+            )
+            with (
+                patch("publish.load_seen_urls", return_value={}),
+                patch("publish.save_seen_urls") as mock_save,
+            ):
+                retired = publish.retire_reviewed_urls(candidates_path=cand_path, meta_path=meta_path)
+                self.assertEqual(retired, 3)
+                mock_save.assert_called_once()
+                saved_list = mock_save.call_args.args[1]
+                self.assertEqual(saved_list, ["https://a.com/1", "https://a.com/2", "https://a.com/3"])
 
     def test_design_system_load_font_prefers_bundled_r2_fonts(self):
         font_file = Path("assets/branding/fonts/Charter.ttc")
@@ -191,6 +235,7 @@ class TestStage4Formatting(unittest.TestCase):
             audio_dir = tmp / "audio"
             audio_dir.mkdir()
             (audio_dir / "01.wav").write_bytes(b"wav")
+            (audio_dir / "01.sha256").write_text("abc", encoding="utf-8")
 
             with (
                 patch.object(r2_sync, "DRAFT_FILES", [str(script_file)]),
@@ -198,8 +243,8 @@ class TestStage4Formatting(unittest.TestCase):
                 patch("r2_sync._get_r2_client", return_value=(mock_client, "bkt", "https://cdn.dev")),
                 patch("r2_sync.upload_file_to_r2", return_value="https://cdn.dev/x") as mock_up,
             ):
-                self.assertEqual(r2_sync.push_draft(), 2)
-                self.assertEqual(mock_up.call_count, 2)
+                self.assertEqual(r2_sync.push_draft(), 3)
+                self.assertEqual(mock_up.call_count, 3)
                 self.assertEqual(r2_sync.pull_draft(), 2)
                 self.assertEqual(r2_sync.cleanup_draft_media(), 4)
 

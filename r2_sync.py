@@ -24,7 +24,15 @@ logger = logging.getLogger(__name__)
 BRANDING_DIR = Path("assets/branding")
 AUDIO_DIR = Path("assets/audio")
 STATE_FILES = ["feedback.json", "script_feedback.json", "seen_urls.json"]
-DRAFT_FILES = ["candidates.json", "shortlist.json", "script.md", "script_meta.json", "output/daily_digest.mp4"]
+DRAFT_FILES = [
+    "candidates.json",
+    "shortlist.json",
+    "script.md",
+    "script_meta.json",
+    "output/daily_digest.mp4",
+    "output/render_meta.json",
+    "output/publish_receipt.json",
+]
 
 
 def _get_r2_client():
@@ -138,6 +146,10 @@ def push_draft() -> int:
     if AUDIO_DIR.exists():
         for wav in sorted(AUDIO_DIR.glob("*.wav")):
             upload_file_to_r2(wav, f"draft/audio/{wav.name}", content_type="audio/wav")
+            count += 1
+        for meta_f in sorted(AUDIO_DIR.glob("*.sha256")) + sorted(AUDIO_DIR.glob("*.json")):
+            ctype = "application/json" if meta_f.suffix == ".json" else "text/plain"
+            upload_file_to_r2(meta_f, f"draft/audio/{meta_f.name}", content_type=ctype)
             count += 1
     logger.info(f"Pushed {count} draft checkpoint file(s) to R2.")
     return count

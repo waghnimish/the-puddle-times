@@ -276,7 +276,17 @@ def run_gate2_telegram(token: str, chat_id: str, timeout_minutes: int) -> None:
             sys.exit(1)
         if low == "regen":
             send_text(token, chat_id, "🔄 Regenerating script...")
-            subprocess.run(["uv", "run", "python", "research_script.py"], check=True)
+            try:
+                subprocess.run(["uv", "run", "python", "research_script.py"], check=True)
+            except subprocess.CalledProcessError as exc:
+                logger.warning(f"Gate 2 script regen failed: {exc}")
+                send_text(
+                    token,
+                    chat_id,
+                    f"⚠️ Script regeneration hit a temporary error (exit {exc.returncode}). "
+                    "Your current draft is untouched — reply `regen` to retry, `edit N: ...`, `ok`, or `q`.",
+                )
+                continue
             send_text(token, chat_id, f"📝 Regenerated Script:\n\n{SCRIPT_FILE.read_text(encoding='utf-8')}\n\nReply `ok`, `edit N: ...`, `regen`, or `q`.")
             continue
 

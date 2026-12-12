@@ -3,22 +3,26 @@ generate_audio.py — The Puddle Times
 Stage 3a: Daily Story Voice Synthesis (Nika via gemini-3.8-flash-tts)
 
 Reads script.md (after Gate 2 review) and synthesizes strictly the 5 daily story
-segments (5 API calls/day total). Intro and Closing Climate Vitals audio come from
-permanent cached Nika + dotara assets in assets/branding/.
+segments (up to 5 API calls/day total, skipping unchanged cached WAVs on resume).
+Intro and Closing Climate Vitals audio come from permanent cached Nika + dotara
+assets in assets/branding/.
 
 Usage:
     uv run python generate_audio.py
 """
 
+import hashlib
 import json
 import logging
 import os
+import random
 import re
 import sys
 import time
 import wave
 from pathlib import Path
 
+import requests
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -36,7 +40,49 @@ SCRIPT_FEEDBACK_FILE = Path("script_feedback.json")
 AUDIO_DIR = Path("assets/audio")
 TTS_MODEL = "gemini-3.8-flash-tts"
 TTS_VOICE = "Nika"
-RATE_LIMIT_DELAY = 16.0  # Free-tier TTS limit is 3 RPM
+RATE_LIMIT_DELAY = 21.0  # Free-tier TTS limit is 3 RPM (1 call every >= 20s)
+MAX_TTS_ATTEMPTS = 6
+BACKOFF_SCHEDULE_SEC = (25, 40, 60, 90, 120)
+TRANSIENT_ERROR_TOKENS = (
+    "429",
+    "500",
+    "502",
+    "503",
+    "504",
+    "UNAVAILABLE",
+    "RESOURCE_EXHAUSTED",
+    "INTERNAL",
+    "DEADLINE_EXCEEDED",
+    "TIMEOUT",
+    "TIMED OUT",
+    "CONNECTION",
+)
+
+
+def _vo_sha256(vo_text: str) -> str:
+    norm = re.sub(r"\s+", " ", vo_text.strip())
+    return hashlib.sha256(f"{TTS_MODEL}:{TTS_VOICE}:{norm}".encode("utf-8")).hexdigest()
+
+
+def _is_transient_tts_error(err: Exception) -> bool:
+    msg = str(err).upper()
+    return any(tok in msg for tok in TRANSIENT_ERROR_TOKENS)
+
+
+def _notify_telegram_failure(message: str) -> None:
+    """Best-effort Telegram alert if TTS exhausts all retries in CI."""
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id:
+        return
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            data={"chat_id": chat_id, "text": message},
+            timeout=10,
+        )
+    except Exception:
+        pass
 
 
 def parse_script_stories(script_path: Path) -> list[dict]:
@@ -174,22 +220,48 @@ def generate_audio():
 
     client = genai.Client(api_key=api_key)
     manifest = []
+    made_api_call_prev = False
 
     logger.info(f"Synthesizing {len(stories)} daily stories with {TTS_MODEL} / {TTS_VOICE}...")
 
     for idx, story in enumerate(stories):
         wav_path = AUDIO_DIR / f"story_{story['index']:02d}.wav"
+        hash_path = AUDIO_DIR / f"story_{story['index']:02d}.sha256"
+        expected_hash = _vo_sha256(story["vo_text"])
+
+        # Reuse cached WAV if resuming /stage3 with identical voiceover text (0 TTS calls)
+        if (
+            wav_path.exists()
+            and wav_path.stat().st_size > 1000
+            and hash_path.exists()
+            and hash_path.read_text(encoding="utf-8").strip() == expected_hash
+        ):
+            logger.info(f"Using cached audio [{story['index']}/{len(stories)}]: {wav_path.name} (0 tokens)")
+            manifest.append({
+                "index": story["index"],
+                "headline": story["headline"],
+                "timecode": story["timecode"],
+                "vo_text": story["vo_text"],
+                "vo_sha256": expected_hash,
+                "audio_file": str(wav_path),
+            })
+            continue
+
+        if made_api_call_prev:
+            time.sleep(RATE_LIMIT_DELAY)
+
         logger.info(f"Synthesizing [{story['index']}/{len(stories)}]: {story['headline'][:55]}...")
 
         try:
             resp = None
-            for attempt in range(3):
+            for attempt in range(MAX_TTS_ATTEMPTS):
                 try:
                     resp = client.models.generate_content(
                         model=TTS_MODEL,
                         contents=story["vo_text"],
                         config=types.GenerateContentConfig(
                             response_modalities=["AUDIO"],
+                            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
                             speech_config=types.SpeechConfig(
                                 voice_config=types.VoiceConfig(
                                     prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=TTS_VOICE)
@@ -199,9 +271,13 @@ def generate_audio():
                     )
                     break
                 except Exception as api_err:
-                    if "429" in str(api_err) and attempt < 2:
-                        wait_s = 30
-                        logger.warning(f"  ⏳ TTS 429 rate limit hit; waiting {wait_s}s before retry...")
+                    if _is_transient_tts_error(api_err) and attempt < MAX_TTS_ATTEMPTS - 1:
+                        base_wait = BACKOFF_SCHEDULE_SEC[min(attempt, len(BACKOFF_SCHEDULE_SEC) - 1)]
+                        wait_s = base_wait + random.uniform(1.0, 4.0)
+                        logger.warning(
+                            f"  ⏳ Transient TTS error on attempt {attempt + 1}/{MAX_TTS_ATTEMPTS} "
+                            f"({api_err}); waiting {wait_s:.1f}s before retry..."
+                        )
                         time.sleep(wait_s)
                     else:
                         raise
@@ -219,6 +295,8 @@ def generate_audio():
                 wav_path.write_bytes(audio_bytes)
             else:
                 raw_pcm_to_wav(audio_bytes, wav_path)
+            hash_path.write_text(expected_hash, encoding="utf-8")
+            made_api_call_prev = True
 
             logger.info(f"  ✓ Saved: {wav_path.name}")
             manifest.append({
@@ -226,14 +304,16 @@ def generate_audio():
                 "headline": story["headline"],
                 "timecode": story["timecode"],
                 "vo_text": story["vo_text"],
+                "vo_sha256": expected_hash,
                 "audio_file": str(wav_path),
             })
 
-            if idx < len(stories) - 1:
-                time.sleep(RATE_LIMIT_DELAY)
-
         except Exception as e:
             logger.error(f"  ✗ Failed to synthesize Story {story['index']}: {e}")
+            _notify_telegram_failure(
+                f"⚠️ Gemini TTS failed on Story {story['index']} after {MAX_TTS_ATTEMPTS} attempts ({e}).\n"
+                "Completed story WAVs are saved in the R2 draft checkpoint — send /stage3 in a few minutes to resume."
+            )
             sys.exit(1)
 
     manifest_file = AUDIO_DIR / "audio_manifest.json"

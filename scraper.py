@@ -123,23 +123,38 @@ def save_seen_urls(seen: dict[str, str], urls: list[str], path: Path = SEEN_URLS
 
 
 def _extract_html_images(html: str, base_url: str, max_images: int = 5) -> list[str]:
-    """Extract clean article image URLs (og:image, twitter:image, and body <img> tags)."""
+    """Extract clean article image URLs (og:image, twitter:image, and <figure>/<article> <img> tags)."""
     candidates = []
     meta_patterns = [
         r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
         r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']',
         r'<meta[^>]+name=["\']twitter:image["\'][^>]+content=["\']([^"\']+)["\']',
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+name=["\']twitter:image["\']',
     ]
     for pat in meta_patterns:
         for m in re.findall(pat, html, flags=re.IGNORECASE):
             candidates.append(urljoin(base_url, m.strip()))
 
-    for m in re.findall(r'<img[^>]+src=["\']([^"\']+)["\']', html, flags=re.IGNORECASE):
-        candidates.append(urljoin(base_url, m.strip()))
+    # Restrict body image scraping strictly to <figure> and <article> blocks so
+    # sidebar/footer "Related Articles" thumbnails are not pulled in.
+    scoped_blocks = re.findall(r"<figure\b[^>]*>(.*?)</figure>", html, flags=re.IGNORECASE | re.DOTALL)
+    if not scoped_blocks:
+        scoped_blocks = re.findall(r"<article\b[^>]*>(.*?)</article>", html, flags=re.IGNORECASE | re.DOTALL)
+    for block in scoped_blocks:
+        # Strip nested <aside> / related-links blocks inside <article>
+        cleaned_block = re.sub(
+            r"<(?:aside|nav|footer)\b[^>]*>.*?</(?:aside|nav|footer)>",
+            " ",
+            block,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        for m in re.findall(r'<img[^>]+(?:data-src|src)=["\']([^"\']+)["\']', cleaned_block, flags=re.IGNORECASE):
+            candidates.append(urljoin(base_url, m.strip()))
 
     skip_tokens = (
         "logo", "icon", "avatar", "favicon", "sprite",
         "pixel", "1x1", "badge", "emoji", "ads", "googleusercontent",
+        "placeholder", "lazyload", "spacer", "author", "newsletter",
     )
     clean = []
     seen = set()

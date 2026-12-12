@@ -4,15 +4,19 @@ Stage 3b: Final Vertical Video Assembly (E1-C Design System)
 
 Assembles:
   - Dynamic-dated Start Banner (2A) using cached Escher ripple frames + intro_audio.wav
+    (skipped cleanly when `--cold-open` is passed for ad/promo cuts)
   - 5 Story segments inside the locked 984x920 E1-C editorial frame with multi-image
-    slideshows, Ken Burns motion inside the window, chunked subtitles, and progress bar
+    slideshows, Ken Burns motion inside the window, character-weighted subtitles,
+    -16 LUFS voice loudness normalization, and progress bar
   - 4 Switchovers (3A puddle ripple pulse + switchover_jaltarang.wav) strictly between stories
   - Dynamic Closing Climate Vitals Banner (4B Hybrid) + cached outro_audio.wav
 
 Usage:
     uv run python build_video.py
+    uv run python build_video.py --cold-open
 """
 
+import argparse
 import json
 import logging
 import re
@@ -21,6 +25,7 @@ import sys
 import tempfile
 from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import requests
 from PIL import Image
@@ -44,10 +49,12 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+IST = ZoneInfo("Asia/Kolkata")
 AUDIO_DIR = Path("assets/audio")
 IMAGE_DIR = Path("assets/images")
 BRANDING_DIR = Path("assets/branding")
 OUTPUT_DIR = Path("output")
+RENDER_META_FILE = OUTPUT_DIR / "render_meta.json"
 META_FILE = Path("script_meta.json")
 SCRIPT_FILE = Path("script.md")
 SHORTLIST_FILE = Path("shortlist.json")
@@ -126,6 +133,18 @@ def split_subtitle_chunks(text: str, words_per_chunk: int = 11) -> list[str]:
     return chunks
 
 
+def subtitle_chunk_weight(chunk: str) -> int:
+    """
+    Estimate spoken duration weight of a subtitle chunk using character length
+    plus natural cadence pauses on commas/semicolons and sentence-ending stops.
+    """
+    clean = re.sub(r"\s+", "", chunk)
+    char_count = max(1, len(clean))
+    minor_pauses = sum(chunk.count(p) for p in (",", ";", ":", "—", "–"))
+    major_pauses = sum(chunk.count(p) for p in (".", "!", "?"))
+    return char_count + 6 * minor_pauses + 12 * major_pauses
+
+
 def parse_gate2_vitals_overrides(script_path: Path, meta: dict) -> dict:
     """Allow manual Gate 2 edits in script.md to override Closing Climate Vitals fields."""
     vitals = dict(meta.get("key_stat", {}))
@@ -144,14 +163,27 @@ def parse_gate2_vitals_overrides(script_path: Path, meta: dict) -> dict:
     return vitals
 
 
-def encode_frames_with_audio(frames_dir: Path, audio_path: Path, duration: float, out_mp4: Path):
-    """Encode numbered frames + audio into uniform 1080x1920 25fps H.264/AAC MP4."""
+def encode_frames_with_audio(
+    frames_dir: Path,
+    audio_path: Path,
+    duration: float,
+    out_mp4: Path,
+    normalize_loudness: bool = False,
+):
+    """
+    Encode numbered frames + audio into uniform 1080x1920 25fps H.264/AAC MP4.
+    Applies -16 LUFS broadcast loudness normalization strictly on daily TTS story
+    segments while leaving pre-mixed intro/outro music ducking untouched.
+    """
+    af_chain = "aresample=44100,aformat=channel_layouts=stereo"
+    if normalize_loudness:
+        af_chain = f"loudnorm=I=-16:TP=-1.5:LRA=11,{af_chain}"
     cmd = [
         "ffmpeg", "-y",
         "-framerate", str(FPS),
         "-i", str(frames_dir / "frame_%05d.jpg"),
         "-i", str(audio_path),
-        "-af", "aresample=44100,aformat=channel_layouts=stereo",
+        "-af", af_chain,
         "-c:v", "libx264", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k",
         "-t", f"{duration:.3f}",
@@ -169,7 +201,7 @@ def render_dynamic_intro(out_mp4: Path) -> float:
 
     duration = get_audio_duration(intro_audio)
     total_frames = max(1, int(round(duration * FPS)))
-    date_label = datetime.now().strftime("%A · %d %b %Y")
+    date_label = datetime.now(IST).strftime("%A · %d %b %Y")
     escher_art = Image.open(ESCHER_PATH).convert("RGB")
     base_banner = compose_start_banner_frame(escher_art, date_label, phase=0.0)
 
@@ -183,7 +215,7 @@ def render_dynamic_intro(out_mp4: Path) -> float:
         tmp_dir = Path(tmp)
         for idx in range(total_frames):
             cached_frames[idx % len(cached_frames)].save(tmp_dir / f"frame_{idx:05d}.jpg", quality=90)
-        encode_frames_with_audio(tmp_dir, intro_audio, duration, out_mp4)
+        encode_frames_with_audio(tmp_dir, intro_audio, duration, out_mp4, normalize_loudness=False)
     return duration
 
 
@@ -263,13 +295,13 @@ def render_story_segment(
     total_frames = max(1, int(round(duration * FPS)))
 
     chunks = split_subtitle_chunks(vo_text)
-    chunk_weights = [max(1, len(c.split())) for c in chunks]
-    total_words = sum(chunk_weights)
+    chunk_weights = [subtitle_chunk_weight(c) for c in chunks]
+    total_weight = max(1, sum(chunk_weights))
     chunk_boundaries = []
     acc = 0
     for w in chunk_weights:
         acc += w
-        chunk_boundaries.append(acc / total_words)
+        chunk_boundaries.append(acc / total_weight)
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
@@ -328,7 +360,7 @@ def render_story_segment(
             )
             frame.save(tmp_dir / f"frame_{f_idx:05d}.jpg", quality=90)
 
-        encode_frames_with_audio(tmp_dir, audio_path, duration, out_mp4)
+        encode_frames_with_audio(tmp_dir, audio_path, duration, out_mp4, normalize_loudness=True)
     return duration
 
 
@@ -359,11 +391,11 @@ def render_dynamic_outro(vitals: dict, baselines: dict, out_mp4: Path) -> float:
         for idx in range(total_frames):
             im = frame_no_sub if idx < cta_start_frame else frame_with_sub
             im.save(tmp_dir / f"frame_{idx:05d}.jpg", quality=90)
-        encode_frames_with_audio(tmp_dir, outro_audio, duration, out_mp4)
+        encode_frames_with_audio(tmp_dir, outro_audio, duration, out_mp4, normalize_loudness=False)
     return duration
 
 
-def build_final_video():
+def build_final_video(cold_open: bool = False):
     manifest_path = AUDIO_DIR / "audio_manifest.json"
     if not manifest_path.exists():
         logger.error("audio_manifest.json not found. Run generate_audio.py first.")
@@ -387,14 +419,20 @@ def build_final_video():
     downloaded_temps: list[Path] = []
     total_duration = 0.0
 
-    # 1. Start Banner (2A)
-    intro_clip = OUTPUT_DIR / "temp_00_intro.mp4"
-    logger.info("🎬 Rendering Start Banner (2A)...")
-    total_duration += render_dynamic_intro(intro_clip)
-    clips.append(intro_clip)
+    # 1. Start Banner (2A) — skipped completely when `--cold-open` is active
+    if cold_open:
+        logger.info("⚡ Cold-open mode active: skipping Start Banner so Story 1 opens at 0:00.")
+    else:
+        intro_clip = OUTPUT_DIR / "temp_00_intro.mp4"
+        logger.info("🎬 Rendering Start Banner (2A)...")
+        total_duration += render_dynamic_intro(intro_clip)
+        clips.append(intro_clip)
 
     # 2. Five Stories + 4 Switchovers strictly between stories
     total_stories = len(manifest)
+    prog_start = 0.0 if cold_open else 0.05
+    prog_span = 0.90 if cold_open else 0.85
+
     for idx, seg in enumerate(manifest):
         s_num = idx + 1
         meta_s = meta_stories[idx] if idx < len(meta_stories) else {}
@@ -413,7 +451,7 @@ def build_final_video():
                 total_stories=total_stories,
                 incoming_source=source_name,
                 incoming_headline=headline,
-                progress_frac=0.05 + 0.85 * (idx / total_stories),
+                progress_frac=prog_start + prog_span * (idx / total_stories),
                 out_mp4=sw_clip,
             )
             clips.append(sw_clip)
@@ -437,8 +475,15 @@ def build_final_video():
             # Last-resort Wikimedia Commons lookup before falling back to Escher motif
             try:
                 from research_script import _fetch_wikimedia_images
-                wiki_query = meta_s.get("broll_query") or headline
-                for w_idx, w_url in enumerate(_fetch_wikimedia_images(wiki_query, max_items=3)):
+                b_queries = meta_s.get("broll_queries") or []
+                wiki_query = (b_queries[0] if b_queries else "") or meta_s.get("broll_query") or headline
+                for w_idx, w_url in enumerate(
+                    _fetch_wikimedia_images(
+                        wiki_query,
+                        positive_prompt=f"News photograph of {headline}",
+                        max_items=3,
+                    )
+                ):
                     dest_base = OUTPUT_DIR / f"temp_wiki_{s_num:02d}_{w_idx}"
                     saved = download_valid_media(w_url, dest_base)
                     if saved is not None:
@@ -461,8 +506,8 @@ def build_final_video():
             vo_text=seg["vo_text"],
             image_paths=story_img_paths,
             audio_path=audio_file,
-            base_progress=0.05 + 0.85 * (idx / total_stories),
-            span_progress=0.85 / total_stories,
+            base_progress=prog_start + prog_span * (idx / total_stories),
+            span_progress=prog_span / total_stories,
             out_mp4=story_clip,
         )
         clips.append(story_clip)
@@ -495,15 +540,40 @@ def build_final_video():
     concat_list.unlink(missing_ok=True)
 
     final_dur = get_audio_duration(final_output)
+    RENDER_META_FILE.write_text(
+        json.dumps(
+            {
+                "cold_open": cold_open,
+                "thumb_offset_ms": 1000 if cold_open else 6000,
+                "duration_sec": round(final_dur, 2),
+                "rendered_at": datetime.now(IST).isoformat(),
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
     logger.info(f"🎉 Final video assembled: {final_output} ({final_dur:.2f}s)")
     if final_dur > 120.0:
         logger.warning(f"⚠️ Video duration ({final_dur:.2f}s) exceeds 120s! Trim script.md VO word count slightly.")
 
     print("\n" + "=" * 60)
     print(f"🎬 Daily digest assembled : {final_output.resolve()}")
+    print(f"⚡ Mode                   : {'Cold-Open (0:00 Story 1)' if cold_open else 'Standard (with Start Banner)'}")
     print(f"⏱️  Total Duration        : {final_dur:.2f}s / 120.0s limit")
     print("=" * 60 + "\n")
 
 
+def main():
+    parser = argparse.ArgumentParser(description="The Puddle Times — Stage 3b Video Builder")
+    parser.add_argument(
+        "--cold-open",
+        action="store_true",
+        help="Skip Start Banner so Story 1 opens immediately at 0:00 (ideal for boosted cuts)",
+    )
+    args = parser.parse_args()
+    build_final_video(cold_open=args.cold_open)
+
+
 if __name__ == "__main__":
-    build_final_video()
+    main()

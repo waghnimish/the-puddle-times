@@ -1,6 +1,6 @@
 # The Puddle Times 🌊
 
-> Climate & environment news — distilled into punchy 120-second short-form videos for Instagram Reels, YouTube Shorts, and TikTok.
+> Human-curated, fact-checked daily climate, ecology & frontline news — distilled into 120-second vertical digests for YouTube Shorts, Instagram Reels, and Facebook Reels.
 
 ---
 
@@ -10,132 +10,97 @@
 
 We believe capitalism — its extractive logic, endless growth imperative, and externalisation of ecological costs — is a root cause of the climate crisis. Our editorial choices reflect this. We prioritise stories about:
 
-- **Systemic critique** — corporate accountability, fossil fuel lobbying, greenwashing, the failures of market-led climate policy
-- **Collective action** — community-led solutions, cooperative movements, indigenous land stewardship, labour and climate justice intersections
-- **Policy and structural change** — we prefer systemic solutions over individual consumer behaviour
-- **The Global South and frontline communities** — those who contributed least to the crisis and suffer most
+- **Frontline & Global South communities** — Indigenous land defence, climate displacement, and working-class environmental health impacts
+- **Earth science & tipping points** — peer-reviewed climate systems research, cryosphere/ocean shifts, and biodiversity collapse
+- **Power, extraction & accountability** — landmark climate litigation, fossil fuel lobbying, corporate greenwashing, and extractive finance
+- **Systemic & collective shifts** — worker/community organizing, binding policy precedents, and scalable public-good breakthroughs
 
-We deliberately deprioritise stories that frame climate change as a problem solved by individual consumer choices, or that centre corporate "green" solutions without critique.
-
----
-
-## Channel Format
-
-| Video | Format | Structure |
-|-------|--------|-----------|
-| **Daily Digest** | 120s | Hook → 5 stories × 20s → Climate Stat → Outro |
-| **Thematic Deep-Dive** | 120s | Mon–Sun intersectional theme calendar |
+We deliberately deprioritise stories that reduce climate action to individual consumer lifestyle choices or uncritical corporate ESG announcements.
 
 ---
 
-## Pipeline Architecture (5 Stages + 3 Human Gates)
+## Daily Digest Structure (`<= 120s`, 9:16 `E1-C` Print Design System)
 
+| Segment | Duration | Details |
+|---------|----------|---------|
+| **Start Banner (`2A`)** | ~4.8s | Animated Escher puddle woodcut ripples + IST date stamp + dotara/Nika intro *(optional skip via `--cold-open`)* |
+| **5 News Stories** | 5 × ~18s | Locked `984×920` editorial frame, 3-beat visual cuts, Ken Burns motion, `-16 LUFS` normalized VO, character-timed captions |
+| **4 Switchovers (`3A`)** | 4 × 0.56s | Puddle ripple pulse + jaltarang chime strictly between stories |
+| **Closing Climate Vitals (`4B`)** | ~9.2s | Key global climate stat + live daily NOAA/NSIDC planetary telemetry (`CO2`, `Arctic Sea Ice`, `Sea Level`, `Ocean Temp`) |
+
+---
+
+## Pipeline Architecture (4 Automated Stages + 3 Human Editorial Gates)
+
+```text
+Stage 1: Offline Ingest, Dedup & Score (0 LLM tokens)
+  ├─ Multi-beat RSS & HTML scraping (~45 global & Global South outlets + ReliefWeb/GNews)
+  ├─ Two-layer event clustering (RapidFuzz lexical + all-MiniLM-L6-v2 cosine similarity)
+  └─ Gated 4-Pillar scorer + LinUCB Contextual Bandit + prototype memory
+   ↓
+Gate 1: Human Story Selection (CLI `gate1.py` or Telegram Bot `telegram_gate.py --gate 1`)
+  └─ Editor picks 5 stories (`y`), skips (`n`), or flags noise (`x`) → trains LinUCB bandit
+   ↓
+Stage 2: Grounded Research, Script & CLIP Visual Ranking (`research_script.py`)
+  ├─ 1 Gemini Flash-Lite call with Google Search Grounding + Gate 2 rewrite few-shot memory
+  ├─ Live NOAA Mauna Loa CO2, NSIDC Sea Ice, NOAA STAR Sea Level & NCEI Ocean Temp (0 tokens)
+  └─ 3-beat visual enrichment (`<figure>`/`<article>` photos + Pixabay MP4 / Wikimedia Commons pixel-ranked locally via `clip-ViT-B-32`)
+   ↓
+Gate 2: Human Script Review (`script.md` locally or via Telegram `ok` / `edit N:` / `regen`)
+   ↓
+Stage 3: Audio Synthesis & Vertical Video Assembly (`generate_audio.py` + `build_video.py`)
+  ├─ Nika voice synthesis (`gemini-3.8-flash-tts`) with 3-RPM pacing, backoff retries & SHA-256 WAV resume cache
+  └─ Pillow + FFmpeg `E1-C` compositor (`1080×1920` @ 25fps, `-16 LUFS` loudness, `--cold-open` support)
+   ↓
+Gate 3: Human Final Cut (Telegram MP4 preview → `publish` / `unlisted` / `private` / `q`)
+   ↓
+Stage 4: Multi-Platform Auto-Publish (`publish.py` + `r2_sync.py`)
+  └─ YouTube Shorts API v3 + Instagram Reels + native Facebook Reels (`/video_reels`), per-platform receipt checkpointing, first-comment bibliography & 7-day `seen_urls.json` retirement
 ```
-Stage 1: Ingest & Score         ← You are here
-   ↓
-Gate 1: Human Story Selection   (approve top 5)
-   ↓
-Stage 2: Deep Research & Script
-   ↓
-Gate 2: Human Script Review     (edit / approve)
-   ↓
-Stage 3: Audio/Video Generation (TTS + Remotion/FFmpeg)
-   ↓
-Gate 3: Human Final Cut         (watch preview → publish)
-   ↓
-Stage 4: Auto-Publish           (Instagram, YouTube Shorts, TikTok)
-```
 
 ---
 
-## Stage 1 — Ingest & Score
-
-### Setup
+## Quickstart (Local CLI)
 
 ```bash
-# 1. Clone the repo and enter it
-cd the-puddle-times
-
-# 2. Install dependencies (uv handles the venv automatically)
+# 1. Install dependencies with uv (Python >= 3.14)
 uv sync
 
-# 3. Configure environment
+# 2. Configure environment
 cp .env.example .env
-# Edit .env and add your GEMINI_API_KEY
-# Get one free at: https://aistudio.google.com/apikey
-```
+# Fill in GEMINI_API_KEY (plus optional PIXABAY_API_KEY, R2_*, META_ACCESS_TOKEN, TELEGRAM_*)
 
-### Run
+# 3. Build permanent cached branding stems once (intro/outro audio + puddle ripple frames)
+uv run python build_branding.py
 
-```bash
-# Run once — scrape, score, output candidates.json
-uv run python ingest.py
-
-# Run on a daily schedule (set time in .env via INGEST_SCHEDULE_TIME)
-uv run python ingest.py --schedule
-
-# Gate 1 — review the leaderboard and approve/reject stories
-uv run python gate1.py
-```
-
-### Output
-
-Produces `candidates.json` — a ranked leaderboard of the top-N climate stories, e.g.:
-
-```json
-{
-  "generated_at": "2026-08-15T07:00:00Z",
-  "total_scraped": 47,
-  "top_n": 10,
-  "candidates": [
-    {
-      "title": "Arctic sea ice hits record summer low",
-      "score": 87,
-      "score_breakdown": {
-        "scale_reach": 23,
-        "scientific_urgency": 24,
-        "actionability": 16,
-        "human_impact": 12,
-        "source_authority": 12
-      },
-      "one_line_pitch": "Arctic ice disappears faster than scientists predicted.",
-      "source_name": "Carbon Brief",
-      "url": "https://..."
-    }
-  ]
-}
+# 4. Run daily pipeline stages locally
+uv run python ingest.py                         # Stage 1 -> candidates.json
+uv run python gate1.py                          # Gate 1  -> shortlist.json + feedback.json
+uv run python research_script.py                # Stage 2 -> script.md + script_meta.json
+# (Review/edit script.md for Gate 2)
+uv run python generate_audio.py                 # Stage 3a -> assets/audio/story_01..05.wav
+uv run python build_video.py                    # Stage 3b -> output/daily_digest.mp4 (pass --cold-open to skip intro)
+uv run python publish.py --dry-run              # Stage 4 preview
+uv run python publish.py --target all --privacy public
 ```
 
 ---
 
-## Scoring Formula (100 pts)
+## Automated Cloud Ops (GitHub Actions + Cloudflare + Telegram)
 
-| Dimension | Max | Description |
-|-----------|-----|-------------|
-| Scale / Reach (SG) | 25 | Global > regional > local impact |
-| Scientific Urgency & Severity (SU) | 25 | How severe and time-sensitive |
-| Actionability & Solutions (SS) | 20 | Solutions > pure doom |
-| Human & Ecological Impact (SC) | 15 | Direct suffering / biodiversity |
-| Source Authority (SA) | 15 | Peer-reviewed / primary source |
-
----
-
-## RSS Sources
-
-Carbon Brief · Inside Climate News · Yale E360 · Mongabay · Climate Central ·  
-NASA Earth · NOAA · The Guardian Environment · BBC Science · Reuters Environment ·  
-AP Climate · Bloomberg Green · DeSmog · Nature Climate Change · Science Magazine
+- **Daily Schedule:** `.github/workflows/daily_digest.yml` runs daily at **5:47 PM IST (`17 12 * * *` UTC)** with cached `uv` wheels and HuggingFace (`MiniLM` + `CLIP`) weights.
+- **Interactive Telegram Gates & Slash Commands:** `cloudflare/telegram_worker.js` dispatches workflow runs from `/run`, `/stage1..4`, `/gate1..3`, `/rerender`, or `/publish`.
+- **Zero-Egress State & Checkpoints:** `r2_sync.py` persists `feedback.json`, `script_feedback.json`, `seen_urls.json`, and interrupted draft checkpoints (`script.md`, `story_*.wav`, `.sha256` sidecars, `publish_receipt.json`) in Cloudflare R2.
 
 ---
 
 ## Tech Stack
 
-| Layer | Tool |
-|-------|------|
-| RSS Parsing | feedparser |
-| Article Extraction | trafilatura |
-| Deduplication | thefuzz |
-| Scoring LLM | Gemini 1.5 Flash |
-| Scheduling | schedule |
-| Video (Stage 3) | Remotion / FFmpeg *(coming soon)* |
-| Publishing (Stage 4) | Instagram / YouTube / TikTok APIs *(coming soon)* |
+| Layer | Tooling |
+|-------|---------|
+| **Feeds & Extraction** | `feedparser`, `trafilatura`, `requests`, `PyYAML` (`feeds.yaml`) |
+| **Offline Dedup & Scoring** | `rapidfuzz`, `sentence-transformers` (`all-MiniLM-L6-v2`), `numpy` (`LinUCB` bandit) |
+| **Multimodal B-Roll Ranking** | `sentence-transformers` (`clip-ViT-B-32`) over Pixabay Video & Wikimedia Commons thumbnails |
+| **Research & TTS** | `google-genai` (`gemini-flash-lite-latest` w/ Search Grounding + `gemini-3.8-flash-tts` `Nika`) |
+| **Design & Video Rendering** | `Pillow` (`design_system.py` E1-C compositor) + `FFmpeg` (`loudnorm`, Ken Burns, sidechain ducking) |
+| **Publishing & Cloud State** | YouTube Data API v3, Meta Graph API v21.0 (IG Reels + FB `/video_reels`), `boto3` (Cloudflare R2), Cloudflare Workers, Telegram Bot API |

@@ -27,7 +27,6 @@ from scorer import (
     load_prototype_memory,
     update_bandit_state,
 )
-from scraper import load_seen_urls, save_seen_urls
 
 CANDIDATES_FILE = Path("candidates.json")
 FEEDBACK_FILE = Path("feedback.json")
@@ -95,7 +94,15 @@ def load_feedback_store() -> dict:
     }
 
 
+MAX_FEEDBACK_HISTORY = 500
+MAX_SESSION_HISTORY = 100
+
+
 def save_feedback_store(store: dict) -> None:
+    if isinstance(store.get("feedback"), list) and len(store["feedback"]) > MAX_FEEDBACK_HISTORY:
+        store["feedback"] = store["feedback"][-MAX_FEEDBACK_HISTORY:]
+    if isinstance(store.get("approved_sessions"), list) and len(store["approved_sessions"]) > MAX_SESSION_HISTORY:
+        store["approved_sessions"] = store["approved_sessions"][-MAX_SESSION_HISTORY:]
     FEEDBACK_FILE.write_text(
         json.dumps(store, indent=2, ensure_ascii=False),
         encoding="utf-8",
@@ -362,9 +369,7 @@ def run_gate1() -> None:
         encoding="utf-8",
     )
 
-    # Mark reviewed URLs as seen (7-day cache) only after Gate 1 completes
-    seen = load_seen_urls()
-    save_seen_urls(seen, [a["url"] for a in candidates if a.get("url")])
+    # Reviewed candidate URLs are retired into seen_urls.json after publish.py succeeds.
 
     _clear()
     _hr("═")
