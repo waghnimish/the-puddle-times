@@ -345,6 +345,40 @@ class TestPipelineHardening(unittest.TestCase):
                 mock_client.return_value.models.generate_content.assert_not_called()
                 self.assertTrue((audio_dir / "audio_manifest.json").exists())
 
+    def test_research_script_thumb_and_build_video_vitals_override(self):
+        import io
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import MagicMock
+        from PIL import Image
+        import build_video
+        import research_script
+
+        self.assertEqual(research_script.now_ist().tzinfo.key, "Asia/Kolkata")
+        self.assertEqual(
+            research_script._normalize_beat_queries({"broll_queries": "flood street, dry river"}),
+            ["flood street", "dry river", "earth climate"],
+        )
+
+        buf = io.BytesIO()
+        Image.new("RGB", (200, 150)).save(buf, format="JPEG")
+        ok_resp = MagicMock(ok=True, content=buf.getvalue())
+        with patch("research_script.requests.get", return_value=ok_resp):
+            im = research_script._download_thumb("https://img.example/ok.jpg")
+            self.assertIsNotNone(im)
+        self.assertIsNone(research_script._download_thumb(""))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sp = Path(tmpdir) / "script.md"
+            sp.write_text(
+                "- **Stat:** 4.2x\n- **Description:** Updated desc\n- **Source:** NOAA\n",
+                encoding="utf-8",
+            )
+            ov = build_video.parse_gate2_vitals_overrides(sp, {"key_stat": {"number": "1x"}})
+            self.assertEqual(ov["number"], "4.2x")
+            self.assertEqual(ov["description"], "Updated desc")
+            self.assertEqual(ov["source"], "NOAA")
+
 
 if __name__ == "__main__":
     unittest.main()
