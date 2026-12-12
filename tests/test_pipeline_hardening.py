@@ -167,6 +167,68 @@ class TestPipelineHardening(unittest.TestCase):
             enriched = research_script.enrich_story_images([story])
             self.assertEqual(enriched[0], ["https://wiki.example/peatland.jpg"])
 
+    def test_score_images_with_clip_applies_negative_prompt_weight(self):
+        from unittest.mock import MagicMock
+        import numpy as np
+        from PIL import Image
+        import text_embedder
+
+        fake_model = MagicMock()
+        # 2 image embeddings + 2 prompt embeddings (pos, neg)
+        fake_model.encode.side_effect = [
+            np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32),
+            np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32),
+        ]
+        imgs = [Image.new("RGB", (64, 64)), Image.new("RGB", (64, 64))]
+        with patch("text_embedder.get_clip_embedder", return_value=fake_model):
+            scores = text_embedder.score_images_with_clip(imgs, "flooded street", "neon cyberpunk", neg_weight=0.35)
+        self.assertAlmostEqual(scores[0], 1.0, places=4)
+        self.assertAlmostEqual(scores[1], -0.35, places=4)
+        self.assertEqual(text_embedder.score_images_with_clip([], "flooded street"), [])
+
+    def test_publish_receipt_and_thumb_offset_helpers(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        import publish
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            vid = tmp / "digest.mp4"
+            vid.write_bytes(b"video-bytes")
+            sha = publish._file_sha256(vid)
+            self.assertEqual(len(sha), 64)
+
+            rec_path = tmp / "receipt.json"
+            rec = publish._load_publish_receipt(sha, receipt_path=rec_path)
+            self.assertEqual(rec["platforms"], {})
+            rec["platforms"]["youtube"] = {"id": "yt1"}
+            publish._save_publish_receipt(rec, receipt_path=rec_path)
+            loaded = publish._load_publish_receipt(sha, receipt_path=rec_path)
+            self.assertEqual(loaded["platforms"]["youtube"]["id"], "yt1")
+
+            rm_path = tmp / "render_meta.json"
+            self.assertEqual(publish._resolve_thumb_offset_ms(rm_path), 6000)
+            rm_path.write_text(json.dumps({"cold_open": True}), encoding="utf-8")
+            self.assertEqual(publish._resolve_thumb_offset_ms(rm_path), 1000)
+            rm_path.write_text(json.dumps({"thumb_offset_ms": 4200}), encoding="utf-8")
+            self.assertEqual(publish._resolve_thumb_offset_ms(rm_path), 4200)
+
+    def test_generate_audio_vo_sha256_and_telegram_alert(self):
+        import generate_audio
+
+        h1 = generate_audio._vo_sha256("Hello   world")
+        h2 = generate_audio._vo_sha256("Hello world")
+        self.assertEqual(h1, h2)
+        self.assertEqual(len(h1), 64)
+
+        with (
+            patch.dict("os.environ", {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "123"}),
+            patch("generate_audio.requests.post") as mock_post,
+        ):
+            generate_audio._notify_telegram_failure("TTS failed")
+            mock_post.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
