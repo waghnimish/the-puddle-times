@@ -511,6 +511,23 @@ class TestPipelineHardening(unittest.TestCase):
             self.assertEqual(picked, ["https://wiki.example/b_t.jpg"])
             self.assertEqual(research_script._fetch_wikimedia_images("", ""), [])
 
+    def test_get_clip_embedder_and_private_ip_ssrf_checks(self):
+        import scraper
+        import text_embedder
+
+        self.assertFalse(scraper._is_safe_http_url("http://localhost:8080/a"))
+        self.assertFalse(scraper._is_safe_http_url("http://10.0.0.5/a"))
+        self.assertFalse(scraper._is_safe_http_url("http://192.168.1.1/a"))
+
+        text_embedder._CLIP_MODEL = None
+        with patch("sentence_transformers.SentenceTransformer", side_effect=[OSError("offline miss"), "FAKE_CLIP"]) as mock_st:
+            m1 = text_embedder.get_clip_embedder()
+            m2 = text_embedder.get_clip_embedder()
+            self.assertEqual(m1, "FAKE_CLIP")
+            self.assertEqual(m2, "FAKE_CLIP")
+            self.assertEqual(mock_st.call_count, 2)
+        text_embedder._CLIP_MODEL = None
+
 
 if __name__ == "__main__":
     unittest.main()
