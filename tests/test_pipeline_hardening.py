@@ -490,6 +490,27 @@ class TestPipelineHardening(unittest.TestCase):
             self.assertEqual(picked, ["https://cdn.pixabay.com/rain.mp4"])
             mock_rank.assert_called_once()
 
+    def test_fetch_wikimedia_images_parses_pages_and_filters_excluded(self):
+        from unittest.mock import MagicMock
+        import research_script
+
+        wiki_resp = MagicMock(ok=True)
+        wiki_resp.json.return_value = {
+            "query": {
+                "pages": {
+                    "1": {"imageinfo": [{"url": "https://wiki.example/a.jpg", "thumburl": "https://wiki.example/a_t.jpg", "mime": "image/jpeg", "width": 800, "height": 600}]},
+                    "2": {"imageinfo": [{"url": "https://wiki.example/b.jpg", "thumburl": "https://wiki.example/b_t.jpg", "mime": "image/jpeg", "width": 800, "height": 600}]},
+                }
+            }
+        }
+        with (
+            patch("research_script.requests.get", return_value=wiki_resp),
+            patch("research_script._rank_candidates_with_clip", side_effect=lambda cands, *a, **kw: [c[0] for c in cands]),
+        ):
+            picked = research_script._fetch_wikimedia_images("flood", "flood", exclude_urls={"https://wiki.example/a_t.jpg"})
+            self.assertEqual(picked, ["https://wiki.example/b_t.jpg"])
+            self.assertEqual(research_script._fetch_wikimedia_images("", ""), [])
+
 
 if __name__ == "__main__":
     unittest.main()
