@@ -415,6 +415,29 @@ class TestPipelineHardening(unittest.TestCase):
                 self.assertTrue((audio_dir / "story_01.wav").exists())
                 self.assertTrue((audio_dir / "story_01.sha256").exists())
 
+    def test_enrich_story_images_scrapes_article_and_ranks_with_clip(self):
+        from PIL import Image
+        import research_script
+
+        story = {
+            "headline": "Glacier Melt Accelerates",
+            "url": "https://news.example/glacier",
+            "broll_queries": ["glacier ice", "ocean wave", "polar coast"],
+            "vo_text": "Glacier melt speeds up. Sea levels rise. Coastal towns adapt.",
+        }
+        dummy_img = Image.new("RGB", (200, 150))
+        with (
+            patch("research_script.fetch_article_data", return_value=(story["url"], "text", ["https://img.example/a.jpg", "https://img.example/b.jpg"], None)),
+            patch("research_script._download_thumb", return_value=dummy_img),
+            patch("research_script.score_images_with_clip", return_value=[0.18, 0.25]),
+            patch("research_script._fetch_wikimedia_images", return_value=["https://wiki.example/c.jpg"]),
+        ):
+            enriched = research_script.enrich_story_images([story])
+        self.assertEqual(
+            enriched[0],
+            ["https://img.example/b.jpg", "https://img.example/a.jpg", "https://wiki.example/c.jpg"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
