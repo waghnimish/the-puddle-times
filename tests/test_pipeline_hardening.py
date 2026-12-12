@@ -438,6 +438,30 @@ class TestPipelineHardening(unittest.TestCase):
             ["https://img.example/b.jpg", "https://img.example/a.jpg", "https://wiki.example/c.jpg"],
         )
 
+    def test_encode_frames_loudnorm_and_cold_open_cli(self):
+        from pathlib import Path
+        import build_video
+
+        with patch("build_video.subprocess.run") as mock_run:
+            build_video.encode_frames_with_audio(
+                Path("frames"), Path("a.wav"), 5.0, Path("out.mp4"), normalize_loudness=True
+            )
+            cmd_loud = mock_run.call_args[0][0]
+            self.assertIn("loudnorm=I=-16:TP=-1.5:LRA=11", " ".join(cmd_loud))
+
+            build_video.encode_frames_with_audio(
+                Path("frames"), Path("a.wav"), 5.0, Path("out.mp4"), normalize_loudness=False
+            )
+            cmd_plain = mock_run.call_args[0][0]
+            self.assertNotIn("loudnorm", " ".join(cmd_plain))
+
+        with (
+            patch("build_video.build_final_video") as mock_bfv,
+            patch("sys.argv", ["build_video.py", "--cold-open"]),
+        ):
+            build_video.main()
+            mock_bfv.assert_called_once_with(cold_open=True)
+
 
 if __name__ == "__main__":
     unittest.main()
