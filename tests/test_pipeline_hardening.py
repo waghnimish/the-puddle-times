@@ -462,6 +462,34 @@ class TestPipelineHardening(unittest.TestCase):
             build_video.main()
             mock_bfv.assert_called_once_with(cold_open=True)
 
+    def test_pixabay_thumb_url_and_bad_tags_filtering(self):
+        from unittest.mock import MagicMock
+        import research_script
+
+        self.assertEqual(
+            research_script._pixabay_thumb_url({"picture_id": "abc"}, {}),
+            "https://i.vimeocdn.com/video/abc_640x360.jpg",
+        )
+        self.assertEqual(
+            research_script._pixabay_thumb_url({"videos": {"small": {"thumbnail": "https://t.jpg"}}}, {}),
+            "https://t.jpg",
+        )
+
+        pix_resp = MagicMock(ok=True)
+        pix_resp.json.return_value = {
+            "hits": [
+                {"tags": "kitchen pot steam", "videos": {"medium": {"url": "https://cdn.pixabay.com/pot.mp4"}}},
+                {"tags": "monsoon rain", "picture_id": "xyz", "videos": {"medium": {"url": "https://cdn.pixabay.com/rain.mp4"}}},
+            ]
+        }
+        with (
+            patch("research_script.requests.get", return_value=pix_resp),
+            patch("research_script._rank_candidates_with_clip", side_effect=lambda cands, *a, **kw: [c[0] for c in cands]) as mock_rank,
+        ):
+            picked = research_script._fetch_pixabay_broll("monsoon rain", "key", "rain street", set())
+            self.assertEqual(picked, ["https://cdn.pixabay.com/rain.mp4"])
+            mock_rank.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
