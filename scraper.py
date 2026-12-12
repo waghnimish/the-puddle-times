@@ -174,12 +174,32 @@ def _extract_html_images(html: str, base_url: str, max_images: int = 5) -> list[
     return clean
 
 
+def _is_safe_http_url(url: str) -> bool:
+    """Allow only public http/https URLs before making outbound fetches."""
+    import ipaddress
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower()
+    if host in ("localhost", "127.0.0.1", "::1"):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+            return False
+    except ValueError:
+        pass
+    return True
+
+
 def fetch_article_data(url: str) -> tuple[str, Optional[str], list[str], Optional[datetime]]:
     """
     Fetch clean full article text, candidate image URLs, and optional publish date
     in one HTTP request.
     Returns (resolved_url, extracted_text, image_urls, published_dt).
     """
+    if not _is_safe_http_url(url):
+        return url, None, [], None
     try:
         response = requests.get(
             url,

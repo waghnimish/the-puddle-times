@@ -229,6 +229,122 @@ class TestPipelineHardening(unittest.TestCase):
             generate_audio._notify_telegram_failure("TTS failed")
             mock_post.assert_called_once()
 
+    def test_publish_main_dry_run_and_receipt_skip(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        import publish
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            vid = tmp / "daily_digest.mp4"
+            vid.write_bytes(b"mp4-bytes")
+            rec_path = tmp / "receipt.json"
+            sha = publish._file_sha256(vid)
+            rec_path.write_text(
+                json.dumps({"video_sha256": sha, "platforms": {"youtube": "yt1", "instagram": "ig1", "facebook": "fb1"}}),
+                encoding="utf-8",
+            )
+            fake_meta = {
+                "title": "T #Shorts",
+                "description": "D",
+                "ig_caption": "IG",
+                "fb_caption": "FB",
+                "tags": ["a"],
+                "duration": 90.0,
+                "thumb_offset_ms": 6000,
+            }
+            with (
+                patch.object(publish, "VIDEO_FILE", vid),
+                patch.object(publish, "RECEIPT_FILE", rec_path),
+                patch("publish.build_metadata", return_value=fake_meta),
+                patch("publish.cleanup_daily"),
+                patch("publish.retire_reviewed_urls") as mock_retire,
+                patch("sys.argv", ["publish.py", "--dry-run"]),
+            ):
+                publish.main()
+                mock_retire.assert_not_called()
+
+            with (
+                patch.object(publish, "VIDEO_FILE", vid),
+                patch.object(publish, "RECEIPT_FILE", rec_path),
+                patch("publish.build_metadata", return_value=fake_meta),
+                patch("publish.upload_youtube") as mock_yt,
+                patch("publish.upload_instagram") as mock_ig,
+                patch("publish.upload_facebook") as mock_fb,
+                patch("publish.upload_file_to_r2") as mock_r2,
+                patch("publish.cleanup_daily"),
+                patch("publish.retire_reviewed_urls") as mock_retire,
+                patch("sys.argv", ["publish.py", "--target", "all"]),
+            ):
+                publish.main()
+                mock_yt.assert_not_called()
+                mock_ig.assert_not_called()
+                mock_fb.assert_not_called()
+                mock_r2.assert_not_called()
+                mock_retire.assert_called_once()
+
+    def test_build_video_helpers_and_scraper_ssrf_guard(self):
+        import io
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import MagicMock
+        from PIL import Image
+        import build_video
+        import scraper
+
+        self.assertTrue(scraper._is_safe_http_url("https://example.com/news"))
+        self.assertFalse(scraper._is_safe_http_url("http://127.0.0.1/admin"))
+        self.assertFalse(scraper._is_safe_http_url("file:///etc/passwd"))
+
+        chunks = build_video.split_subtitle_chunks("One two three four five six, seven eight nine ten eleven twelve.")
+        self.assertGreaterEqual(len(chunks), 2)
+
+        buf = io.BytesIO()
+        Image.new("RGB", (400, 300)).save(buf, format="JPEG")
+        fake_resp = MagicMock()
+        fake_resp.headers = {"content-type": "image/jpeg"}
+        fake_resp.content = buf.getvalue()
+        fake_resp.raise_for_status.return_value = None
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dest_base = Path(tmpdir) / "img"
+            with patch("build_video.requests.get", return_value=fake_resp):
+                saved = build_video.download_valid_media("https://example.com/pic.jpg", dest_base)
+            self.assertIsNotNone(saved)
+            self.assertTrue(saved.exists())
+
+    def test_generate_audio_uses_sha256_cache(self):
+        import tempfile
+        from pathlib import Path
+        import generate_audio
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            script_path = tmp / "script.md"
+            script_path.write_text(
+                "## [0:05 - 0:24] Story 1: Title\n*Source: NPR*\n\nCached narration text.\n\n---\n",
+                encoding="utf-8",
+            )
+            audio_dir = tmp / "audio"
+            audio_dir.mkdir()
+            wav_path = audio_dir / "story_01.wav"
+            wav_path.write_bytes(b"RIFF" + b"\x00" * 1200)
+            (audio_dir / "story_01.sha256").write_text(
+                generate_audio._vo_sha256("Cached narration text."),
+                encoding="utf-8",
+            )
+            with (
+                patch.dict("os.environ", {"GEMINI_API_KEY": "fake"}),
+                patch.object(generate_audio, "SCRIPT_FILE", script_path),
+                patch.object(generate_audio, "META_FILE", tmp / "missing_meta.json"),
+                patch.object(generate_audio, "AUDIO_DIR", audio_dir),
+                patch("generate_audio.genai.Client") as mock_client,
+            ):
+                generate_audio.generate_audio()
+                mock_client.return_value.models.generate_content.assert_not_called()
+                self.assertTrue((audio_dir / "audio_manifest.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

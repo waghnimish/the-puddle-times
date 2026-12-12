@@ -76,7 +76,8 @@ def _file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def _load_publish_receipt(video_sha: str, receipt_path: Path = RECEIPT_FILE) -> dict:
+def _load_publish_receipt(video_sha: str, receipt_path: Path | None = None) -> dict:
+    receipt_path = receipt_path or RECEIPT_FILE
     if receipt_path.exists():
         try:
             data = json.loads(receipt_path.read_text(encoding="utf-8"))
@@ -87,7 +88,8 @@ def _load_publish_receipt(video_sha: str, receipt_path: Path = RECEIPT_FILE) -> 
     return {"video_sha256": video_sha, "platforms": {}}
 
 
-def _save_publish_receipt(receipt: dict, receipt_path: Path = RECEIPT_FILE) -> None:
+def _save_publish_receipt(receipt: dict, receipt_path: Path | None = None) -> None:
+    receipt_path = receipt_path or RECEIPT_FILE
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
     receipt_path.write_text(json.dumps(receipt, indent=2, ensure_ascii=False), encoding="utf-8")
 
@@ -520,7 +522,7 @@ def main() -> None:
 
     if want_yt:
         if done.get("youtube"):
-            logger.info(f"⏭️  Skipping YouTube (already published in receipt: {done['youtube']})")
+            logger.info("⏭️  Skipping YouTube (already published in receipt).")
         else:
             done["youtube"] = upload_youtube(VIDEO_FILE, meta_info, privacy=args.privacy)
             _save_publish_receipt(receipt)
@@ -536,14 +538,14 @@ def main() -> None:
 
     if want_ig:
         if done.get("instagram"):
-            logger.info(f"⏭️  Skipping Instagram (already published in receipt: {done['instagram']})")
+            logger.info("⏭️  Skipping Instagram (already published in receipt).")
         else:
             done["instagram"] = upload_instagram(VIDEO_FILE, meta_info, video_url=shared_r2_url)
             _save_publish_receipt(receipt)
 
     if want_fb:
         if done.get("facebook"):
-            logger.info(f"⏭️  Skipping Facebook (already published in receipt: {done['facebook']})")
+            logger.info("⏭️  Skipping Facebook (already published in receipt).")
         else:
             done["facebook"] = upload_facebook(VIDEO_FILE, meta_info, video_url=shared_r2_url)
             _save_publish_receipt(receipt)
