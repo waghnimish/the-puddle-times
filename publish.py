@@ -94,6 +94,9 @@ def _save_publish_receipt(receipt: dict, receipt_path: Path | None = None) -> No
     receipt_path.write_text(json.dumps(receipt, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+GRAPH_API_BASE = "https://graph.facebook.com/v21.0"
+
+
 def _resolve_thumb_offset_ms(render_meta_path: Path = RENDER_META_FILE) -> int:
     """Return Instagram Reels cover frame offset in ms (6000ms normal, 1000ms cold-open)."""
     if render_meta_path.exists():
@@ -106,6 +109,115 @@ def _resolve_thumb_offset_ms(render_meta_path: Path = RENDER_META_FILE) -> int:
         except Exception:
             pass
     return 6000
+
+
+def _resolve_ig_permalink(media_id: str, token: str) -> str:
+    """
+    Fetch clickable Instagram Reel permalink (or profile `/reels/` URL) for `media_id`.
+    Never fabricates `/reel/{numeric_id}/` since Instagram requires a Base64 shortcode.
+    """
+    username = ""
+    for attempt in range(2):
+        try:
+            resp = requests.get(
+                f"{GRAPH_API_BASE}/{media_id}",
+                params={"fields": "permalink,username", "access_token": token},
+                timeout=15,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            if payload.get("permalink"):
+                return str(payload["permalink"])
+            username = str(payload.get("username") or "").strip()
+        except Exception as exc:
+            if attempt == 0:
+                time.sleep(1)
+                continue
+            logger.warning(f"  Could not fetch IG permalink ({exc}); using non-shortcode fallback.")
+    if username:
+        return f"https://www.instagram.com/{username}/reels/"
+    return f"Published (media_id={media_id})"
+
+
+def _resolve_fb_permalink(fb_video_id: str, page_token: str) -> str:
+    """Fetch clickable Facebook Reel URL for `fb_video_id` (falls back to valid `/reel/{id}`)."""
+    try:
+        resp = requests.get(
+            f"{GRAPH_API_BASE}/{fb_video_id}",
+            params={"fields": "permalink_url", "access_token": page_token},
+            timeout=15,
+        )
+        resp.raise_for_status()
+        link = resp.json().get("permalink_url")
+        if link:
+            s_link = str(link)
+            return s_link if s_link.startswith("http") else f"https://www.facebook.com{s_link}"
+    except Exception as exc:
+        logger.warning(f"  Could not fetch FB permalink ({exc}); using /reel/ URL.")
+    return f"https://www.facebook.com/reel/{fb_video_id}"
+
+
+def _format_receipt_entry(key: str, raw_val: object) -> str:
+    """Normalize legacy receipt values (raw IDs or dicts) into clean display strings/URLs."""
+    val = str(raw_val.get("url") or raw_val.get("id") or "") if isinstance(raw_val, dict) else str(raw_val).strip()
+    if not val or val.startswith(("http://", "https://", "Published ")):
+        return val
+    if key == "youtube":
+        return f"https://youtube.com/shorts/{val}"
+    if key == "facebook" and val.isdigit():
+        return f"https://www.facebook.com/reel/{val}"
+    if key == "instagram" and val.isdigit():
+        token = os.getenv("META_ACCESS_TOKEN", "").strip()
+        return _resolve_ig_permalink(val, token) if token else f"Published (media_id={val})"
+    return val
+
+
+def notify_publish_links(
+    done: dict[str, object],
+    date_str: str | None = None,
+    failed_platforms: list[str] | None = None,
+) -> bool:
+    """Send clickable YouTube / Instagram / Facebook verification links to Telegram."""
+    tg_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    if not tg_token or not chat_id:
+        return False
+    stamp = date_str or now_ist().strftime("%d %b")
+    failed = failed_platforms or []
+    header = (
+        f"⚠️ Partial Publish · The Puddle Times · {stamp} "
+        f"(failed: {', '.join(failed)} — all other requested platforms were attempted; send /publish to retry failed):"
+        if failed
+        else f"✅ Published · The Puddle Times · {stamp}:"
+    )
+    lines = [header]
+    for label, key in (("YouTube", "youtube"), ("Instagram", "instagram"), ("Facebook", "facebook")):
+        if done.get(key):
+            lines.append(f"• {label}: {_format_receipt_entry(key, done[key])}")
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{tg_token}/sendMessage",
+            data={"chat_id": chat_id, "text": "\n".join(lines)},
+            timeout=15,
+        ).raise_for_status()
+        return True
+    except Exception as exc:
+        logger.warning(f"Could not send Telegram publish verification card: {exc}")
+        return False
+
+
+def _run_platform_step(label: str, key: str, fn, receipt: dict) -> None:
+    """Execute one platform upload if not already in `receipt`, saving receipt immediately."""
+    existing = receipt["platforms"].get(key)
+    if existing:
+        normalized = _format_receipt_entry(key, existing)
+        if normalized != existing:
+            receipt["platforms"][key] = normalized
+            _save_publish_receipt(receipt)
+        logger.info(f"⏭️  Skipping {label} (already published in receipt: {normalized}).")
+        return
+    receipt["platforms"][key] = fn()
+    _save_publish_receipt(receipt)
 
 
 def build_metadata(meta_path: Path = META_FILE, video_path: Path = VIDEO_FILE) -> dict:
@@ -258,7 +370,7 @@ def upload_instagram(video_path: Path, meta_info: dict, video_url: str | None = 
         logger.error("META_ACCESS_TOKEN not set in .env.")
         sys.exit(1)
 
-    graph = "https://graph.facebook.com/v21.0"
+    graph = GRAPH_API_BASE
     ig_user_id = os.getenv("IG_USER_ID", "").strip()
     if not ig_user_id:
         pages = requests.get(
@@ -323,7 +435,8 @@ def upload_instagram(video_path: Path, meta_info: dict, video_url: str | None = 
     )
     pub_resp.raise_for_status()
     media_id = pub_resp.json()["id"]
-    logger.info(f"✅ Published Instagram Reel (media_id={media_id})")
+    permalink = _resolve_ig_permalink(media_id, token)
+    logger.info(f"✅ Published Instagram Reel: {permalink} (media_id={media_id})")
 
     # Post full stories, sources, telemetry & credits as the first comment
     try:
@@ -336,7 +449,7 @@ def upload_instagram(video_path: Path, meta_info: dict, video_url: str | None = 
     except Exception as ce:
         logger.warning(f"  Could not post IG first comment: {ce}")
 
-    return media_id
+    return permalink
 
 
 def upload_facebook(video_path: Path, meta_info: dict, video_url: str | None = None) -> str:
@@ -349,7 +462,7 @@ def upload_facebook(video_path: Path, meta_info: dict, video_url: str | None = N
         logger.error("META_ACCESS_TOKEN not set in .env.")
         sys.exit(1)
 
-    graph = "https://graph.facebook.com/v21.0"
+    graph = GRAPH_API_BASE
     pages = requests.get(
         f"{graph}/me/accounts",
         params={"fields": "id,name,access_token", "access_token": token},
@@ -406,7 +519,8 @@ def upload_facebook(video_path: Path, meta_info: dict, video_url: str | None = N
         timeout=60,
     )
     finish_resp.raise_for_status()
-    logger.info(f"✅ Published native Facebook Reel to '{page.get('name')}' (video_id={fb_video_id})")
+    reel_url = _resolve_fb_permalink(fb_video_id, page_token)
+    logger.info(f"✅ Published native Facebook Reel to '{page.get('name')}': {reel_url}")
 
     try:
         requests.post(
@@ -418,7 +532,7 @@ def upload_facebook(video_path: Path, meta_info: dict, video_url: str | None = N
     except Exception as ce:
         logger.warning(f"  Could not post Facebook first comment: {ce}")
 
-    return fb_video_id
+    return reel_url
 
 
 def retire_reviewed_urls(
@@ -483,6 +597,55 @@ def upload_postiz(video_path: Path, meta_info: dict) -> dict:
     return res.json()
 
 
+def _prepare_shared_r2_url(want_ig: bool, want_fb: bool, done: dict) -> str | None:
+    """Upload MP4 once to Cloudflare R2 when Instagram or Facebook Reels needs a hosted URL."""
+    need_r2 = (want_ig and not done.get("instagram")) or (want_fb and not done.get("facebook"))
+    if not need_r2:
+        return None
+    r2_key = f"daily/daily_digest_{now_ist().strftime('%Y%m%d_%H%M%S')}.mp4"
+    logger.info("Uploading MP4 once to Cloudflare R2 for Meta Reels publishing...")
+    url = upload_file_to_r2(VIDEO_FILE, r2_key, content_type="video/mp4")
+    logger.info(f"  ✓ Shared R2 public URL ready: {url}")
+    return url
+
+
+def _build_platform_steps(
+    want_yt: bool,
+    want_ig: bool,
+    want_fb: bool,
+    meta_info: dict,
+    privacy: str,
+    shared_r2_url: str | None,
+) -> list[tuple[str, str, object]]:
+    steps: list[tuple[str, str, object]] = []
+    if want_yt:
+        steps.append(("YouTube", "youtube", lambda: upload_youtube(VIDEO_FILE, meta_info, privacy=privacy)))
+    if want_ig:
+        steps.append(("Instagram", "instagram", lambda: upload_instagram(VIDEO_FILE, meta_info, video_url=shared_r2_url)))
+    if want_fb:
+        steps.append(("Facebook", "facebook", lambda: upload_facebook(VIDEO_FILE, meta_info, video_url=shared_r2_url)))
+    return steps
+
+
+def _execute_platform_steps(steps: list[tuple[str, str, object]], receipt: dict) -> list[str]:
+    """Attempt all requested platforms, recording successes and returning any failed labels."""
+    failed: list[str] = []
+    for label, key, fn in steps:
+        try:
+            _run_platform_step(label, key, fn, receipt)
+        except Exception as exc:
+            logger.error(f"Failed publishing to {label}: {exc}")
+            failed.append(label)
+    return failed
+
+
+def _cleanup_daily_best_effort() -> None:
+    try:
+        cleanup_daily()
+    except Exception as ce:
+        logger.warning(f"Could not clean up temporary R2 daily/ videos: {ce}")
+
+
 def main() -> None:
     load_dotenv()
     parser = argparse.ArgumentParser(description="The Puddle Times — Stage 4 Publisher")
@@ -512,52 +675,26 @@ def main() -> None:
         retire_reviewed_urls()
         return
 
-    video_sha = _file_sha256(VIDEO_FILE)
-    receipt = _load_publish_receipt(video_sha)
+    receipt = _load_publish_receipt(_file_sha256(VIDEO_FILE))
     done = receipt["platforms"]
 
     want_yt = args.target in ("youtube", "all")
     want_ig = args.target in ("instagram", "all")
     want_fb = args.target in ("facebook", "all")
 
-    if want_yt:
-        if done.get("youtube"):
-            logger.info("⏭️  Skipping YouTube (already published in receipt).")
-        else:
-            done["youtube"] = upload_youtube(VIDEO_FILE, meta_info, privacy=args.privacy)
-            _save_publish_receipt(receipt)
-
-    # Share a single Cloudflare R2 upload across Instagram & Facebook Reels
-    shared_r2_url: str | None = None
-    need_r2 = (want_ig and not done.get("instagram")) or (want_fb and not done.get("facebook"))
-    if need_r2:
-        r2_key = f"daily/daily_digest_{now_ist().strftime('%Y%m%d_%H%M%S')}.mp4"
-        logger.info("Uploading MP4 once to Cloudflare R2 for Meta Reels publishing...")
-        shared_r2_url = upload_file_to_r2(VIDEO_FILE, r2_key, content_type="video/mp4")
-        logger.info(f"  ✓ Shared R2 public URL ready: {shared_r2_url}")
-
-    if want_ig:
-        if done.get("instagram"):
-            logger.info("⏭️  Skipping Instagram (already published in receipt).")
-        else:
-            done["instagram"] = upload_instagram(VIDEO_FILE, meta_info, video_url=shared_r2_url)
-            _save_publish_receipt(receipt)
-
-    if want_fb:
-        if done.get("facebook"):
-            logger.info("⏭️  Skipping Facebook (already published in receipt).")
-        else:
-            done["facebook"] = upload_facebook(VIDEO_FILE, meta_info, video_url=shared_r2_url)
-            _save_publish_receipt(receipt)
+    shared_r2_url = _prepare_shared_r2_url(want_ig, want_fb, done)
+    steps = _build_platform_steps(want_yt, want_ig, want_fb, meta_info, args.privacy, shared_r2_url)
+    failed_platforms = _execute_platform_steps(steps, receipt)
 
     if want_ig or want_fb:
-        try:
-            cleanup_daily()
-        except Exception as ce:
-            logger.warning(f"Could not clean up temporary R2 daily/ videos: {ce}")
+        _cleanup_daily_best_effort()
 
-    # Retire all reviewed Gate 1 candidates + published story URLs strictly after publish succeeds
+    if failed_platforms:
+        notify_publish_links(done, failed_platforms=failed_platforms)
+        sys.exit(1)
+
     retire_reviewed_urls()
+    notify_publish_links(done)
 
 
 if __name__ == "__main__":

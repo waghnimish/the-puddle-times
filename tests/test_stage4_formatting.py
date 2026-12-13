@@ -111,19 +111,22 @@ class TestStage4Formatting(unittest.TestCase):
         finish_resp.json.return_value = {"success": True}
         comment_resp = MagicMock()
 
+        permalink_resp = MagicMock()
+        permalink_resp.json.return_value = {"permalink_url": "/reel/vid456/"}
+
         with tempfile.TemporaryDirectory() as tmpdir:
             vid = Path(tmpdir) / "digest.mp4"
             vid.write_bytes(b"mp4")
             with (
                 patch.dict("os.environ", {"META_ACCESS_TOKEN": "tok"}),
-                patch("publish.requests.get", return_value=accounts_resp),
+                patch("publish.requests.get", side_effect=[accounts_resp, permalink_resp]),
                 patch(
                     "publish.requests.post",
                     side_effect=[start_resp, rupload_resp, finish_resp, comment_resp],
                 ) as mock_post,
             ):
-                fb_id = publish.upload_facebook(vid, meta_info, video_url="https://cdn.example.com/digest.mp4")
-                self.assertEqual(fb_id, "vid456")
+                fb_url = publish.upload_facebook(vid, meta_info, video_url="https://cdn.example.com/digest.mp4")
+                self.assertEqual(fb_url, "https://www.facebook.com/reel/vid456/")
                 self.assertEqual(mock_post.call_count, 4)
                 self.assertIn("/video_reels", mock_post.call_args_list[0].args[0])
                 self.assertEqual(
@@ -173,17 +176,20 @@ class TestStage4Formatting(unittest.TestCase):
         pub_resp.json.return_value = {"id": "ig_media_99"}
         comment_resp = MagicMock()
 
+        permalink_resp = MagicMock()
+        permalink_resp.json.return_value = {"permalink": "https://www.instagram.com/reel/Cxyz99/"}
+
         with tempfile.TemporaryDirectory() as tmpdir:
             vid = Path(tmpdir) / "digest.mp4"
             vid.write_bytes(b"mp4")
             with (
                 patch.dict("os.environ", {"META_ACCESS_TOKEN": "tok"}),
                 patch("publish.upload_file_to_r2", return_value="https://cdn.dev/digest.mp4") as mock_r2,
-                patch("publish.requests.get", side_effect=[accounts_resp, status_resp]),
+                patch("publish.requests.get", side_effect=[accounts_resp, status_resp, permalink_resp]),
                 patch("publish.requests.post", side_effect=[container_resp, pub_resp, comment_resp]) as mock_post,
             ):
-                media_id = publish.upload_instagram(vid, meta_info, video_url="https://cdn.dev/shared.mp4")
-                self.assertEqual(media_id, "ig_media_99")
+                ig_url = publish.upload_instagram(vid, meta_info, video_url="https://cdn.dev/shared.mp4")
+                self.assertEqual(ig_url, "https://www.instagram.com/reel/Cxyz99/")
                 mock_r2.assert_not_called()
                 self.assertEqual(mock_post.call_args_list[0].kwargs["data"]["thumb_offset"], "6000")
 
@@ -247,6 +253,140 @@ class TestStage4Formatting(unittest.TestCase):
                 self.assertEqual(mock_up.call_count, 3)
                 self.assertEqual(r2_sync.pull_draft(), 2)
                 self.assertEqual(r2_sync.cleanup_draft_media(), 4)
+
+
+    def test_cleanup_draft_and_r2_sync_cli_main_flags(self):
+        mock_client = MagicMock()
+        paginator = MagicMock()
+        paginator.paginate.return_value = [
+            {"Contents": [{"Key": "draft/candidates.json"}, {"Key": "draft/audio/story_01.wav"}]}
+        ]
+        mock_client.get_paginator.return_value = paginator
+
+        with patch("r2_sync._get_r2_client", return_value=(mock_client, "bkt", "https://cdn.dev")):
+            deleted = r2_sync.cleanup_draft()
+            self.assertEqual(deleted, 2)
+            mock_client.delete_objects.assert_called_once_with(
+                Bucket="bkt",
+                Delete={"Objects": [{"Key": "draft/candidates.json"}, {"Key": "draft/audio/story_01.wav"}]},
+            )
+
+        with patch("r2_sync.cleanup_draft", return_value=2) as mock_cd:
+            r2_sync.main(["--cleanup-draft"])
+            mock_cd.assert_called_once()
+
+    def test_ig_non_shortcode_fallbacks_and_legacy_receipt_normalization(self):
+        # 1. IG fallback when permalink missing but username present -> profile /reels/ URL
+        user_only_resp = MagicMock()
+        user_only_resp.json.return_value = {"username": "thepuddletimes"}
+        with patch("publish.requests.get", return_value=user_only_resp):
+            self.assertEqual(
+                publish._resolve_ig_permalink("180123456", "tok"),
+                "https://www.instagram.com/thepuddletimes/reels/",
+            )
+
+        # 2. IG fallback when API errors on both attempts -> clean non-URL label (never fake /reel/{numeric_id}/)
+        with (
+            patch("publish.time.sleep"),
+            patch("publish.requests.get", side_effect=RuntimeError("graph timeout")),
+        ):
+            ig_fb = publish._resolve_ig_permalink("180123456", "tok")
+            self.assertEqual(ig_fb, "Published (media_id=180123456)")
+            self.assertNotIn("/reel/180123456", ig_fb)
+            self.assertEqual(publish._resolve_fb_permalink("2399100", "ptok"), "https://www.facebook.com/reel/2399100")
+
+        # 3. Legacy receipt compatibility (raw numeric IDs & video IDs)
+        with patch.dict("os.environ", {"META_ACCESS_TOKEN": ""}, clear=False):
+            self.assertEqual(publish._format_receipt_entry("youtube", "abcXYZ"), "https://youtube.com/shorts/abcXYZ")
+            self.assertEqual(publish._format_receipt_entry("facebook", "2399100890"), "https://www.facebook.com/reel/2399100890")
+            self.assertEqual(publish._format_receipt_entry("instagram", "179882716"), "Published (media_id=179882716)")
+            self.assertEqual(publish._format_receipt_entry("other", "custom_ref"), "custom_ref")
+
+    def test_main_attempts_all_remaining_platforms_on_middle_failure_and_resumes(self):
+        with patch.dict("os.environ", {"TELEGRAM_BOT_TOKEN": "", "TELEGRAM_CHAT_ID": ""}, clear=False):
+            self.assertFalse(publish.notify_publish_links({"youtube": "https://youtube.com/shorts/1"}))
+
+        links = {
+            "youtube": "https://youtube.com/shorts/yt1",
+            "instagram": "https://www.instagram.com/reel/Cxyz1/",
+            "facebook": "2399100890",
+        }
+        with (
+            patch.dict("os.environ", {"TELEGRAM_BOT_TOKEN": "bot123", "TELEGRAM_CHAT_ID": "999"}),
+            patch("publish.requests.post") as mock_post,
+        ):
+            mock_post.return_value.raise_for_status.return_value = None
+            self.assertTrue(publish.notify_publish_links(links, date_str="13 Dec"))
+            msg = mock_post.call_args.kwargs["data"]["text"]
+            self.assertIn("https://youtube.com/shorts/yt1", msg)
+            self.assertIn("https://www.instagram.com/reel/Cxyz1/", msg)
+            self.assertIn("https://www.facebook.com/reel/2399100890", msg)
+
+            mock_post.side_effect = RuntimeError("tg down")
+            self.assertFalse(publish.notify_publish_links(links, date_str="13 Dec", failed_platforms=["Instagram"]))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            vid = tmp / "daily_digest.mp4"
+            vid.write_bytes(b"mp4-content")
+            rec_path = tmp / "receipt.json"
+            fake_meta = {
+                "title": "T #Shorts",
+                "description": "D",
+                "ig_caption": "IG",
+                "fb_caption": "FB",
+                "tags": ["a"],
+                "duration": 95.0,
+                "thumb_offset_ms": 6000,
+            }
+            # Run 1: Instagram fails in the middle, but Facebook MUST still be attempted & saved in receipt!
+            with (
+                patch.object(publish, "VIDEO_FILE", vid),
+                patch.object(publish, "RECEIPT_FILE", rec_path),
+                patch("publish.build_metadata", return_value=fake_meta),
+                patch("publish.upload_file_to_r2", return_value="https://cdn.dev/shared.mp4") as mock_r2,
+                patch("publish.upload_youtube", return_value="https://youtube.com/shorts/y1"),
+                patch("publish.upload_instagram", side_effect=RuntimeError("ig transient 500")),
+                patch("publish.upload_facebook", return_value="https://www.facebook.com/reel/f1") as mock_fb1,
+                patch("publish.cleanup_daily") as mock_clean1,
+                patch("publish.retire_reviewed_urls") as mock_retire1,
+                patch("publish.notify_publish_links") as mock_notify1,
+                patch("sys.argv", ["publish.py", "--target", "all"]),
+            ):
+                with self.assertRaises(SystemExit) as cm:
+                    publish.main()
+                self.assertEqual(cm.exception.code, 1)
+                mock_r2.assert_called_once()
+                mock_fb1.assert_called_once()
+                mock_clean1.assert_called_once()
+                mock_retire1.assert_not_called()
+                self.assertEqual(mock_notify1.call_args.kwargs["failed_platforms"], ["Instagram"])
+
+            saved_rec = json.loads(rec_path.read_text(encoding="utf-8"))
+            self.assertIn("youtube", saved_rec["platforms"])
+            self.assertIn("facebook", saved_rec["platforms"])
+            self.assertNotIn("instagram", saved_rec["platforms"])
+
+            # Run 2: Resume skips YT & FB, publishes only Instagram, retires URLs, and sends full success card!
+            with (
+                patch.object(publish, "VIDEO_FILE", vid),
+                patch.object(publish, "RECEIPT_FILE", rec_path),
+                patch("publish.build_metadata", return_value=fake_meta),
+                patch("publish.upload_file_to_r2", return_value="https://cdn.dev/shared2.mp4"),
+                patch("publish.upload_youtube") as mock_yt2,
+                patch("publish.upload_instagram", return_value="https://www.instagram.com/reel/i1/") as mock_ig2,
+                patch("publish.upload_facebook") as mock_fb2,
+                patch("publish.cleanup_daily", side_effect=RuntimeError("non-fatal r2 cleanup")),
+                patch("publish.retire_reviewed_urls") as mock_retire2,
+                patch("publish.notify_publish_links") as mock_notify2,
+                patch("sys.argv", ["publish.py", "--target", "all"]),
+            ):
+                publish.main()
+                mock_yt2.assert_not_called()
+                mock_fb2.assert_not_called()
+                mock_ig2.assert_called_once()
+                mock_retire2.assert_called_once()
+                mock_notify2.assert_called_once()
 
 
 if __name__ == "__main__":

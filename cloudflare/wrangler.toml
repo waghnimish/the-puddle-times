@@ -1,0 +1,9 @@
+# Cloudflare Worker configuration — The Puddle Times
+# Deploy via CLI: `cd cloudflare && npx wrangler deploy` (or configure in Cloudflare Dashboard)
+name = "the-puddle-times-worker"
+main = "telegram_worker.js"
+compatibility_date = "2026-01-01"
+
+[triggers]
+# 12:17 UTC == 17:47 (5:47 PM) IST daily
+crons = ["17 12 * * *"]

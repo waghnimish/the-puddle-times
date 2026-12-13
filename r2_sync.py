@@ -188,45 +188,54 @@ def cleanup_draft_media() -> int:
     return deleted
 
 
-def cleanup_daily() -> int:
-    """Delete all temporary daily/ video uploads from R2 to conserve free storage."""
+def _delete_prefix_objects(prefix: str) -> int:
+    """Delete all objects matching `prefix` in the configured R2 bucket."""
     client, bucket, _ = _get_r2_client()
     paginator = client.get_paginator("list_objects_v2")
     deleted = 0
-    for page in paginator.paginate(Bucket=bucket, Prefix="daily/"):
+    for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
         keys = [{"Key": obj["Key"]} for obj in page.get("Contents", [])]
         if keys:
             client.delete_objects(Bucket=bucket, Delete={"Objects": keys})
             deleted += len(keys)
+    return deleted
+
+
+def cleanup_draft() -> int:
+    """Delete the entire draft/ checkpoint prefix from R2 after publish succeeds."""
+    deleted = _delete_prefix_objects("draft/")
+    logger.info(f"Cleaned up {deleted} draft checkpoint object(s) from R2.")
+    return deleted
+
+
+def cleanup_daily() -> int:
+    """Delete all temporary daily/ video uploads from R2 to conserve free storage."""
+    deleted = _delete_prefix_objects("daily/")
     logger.info(f"Cleaned up {deleted} temporary daily/ object(s) from R2.")
     return deleted
 
 
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Cloudflare R2 Asset & State Sync")
+    actions = {
+        "push_branding": push_branding,
+        "pull_branding": pull_branding,
+        "push_state": push_state,
+        "pull_state": pull_state,
+        "push_draft": push_draft,
+        "pull_draft": pull_draft,
+        "cleanup_daily": cleanup_daily,
+        "cleanup_draft": cleanup_draft,
+        "cleanup_draft_media": cleanup_draft_media,
+    }
+    for flag in actions:
+        parser.add_argument(f"--{flag.replace('_', '-')}", action="store_true")
+    args = parser.parse_args(argv)
+    for flag, fn in actions.items():
+        if getattr(args, flag):
+            fn()
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)-8s %(message)s")
-    parser = argparse.ArgumentParser(description="Cloudflare R2 Asset & State Sync")
-    parser.add_argument("--push-branding", action="store_true")
-    parser.add_argument("--pull-branding", action="store_true")
-    parser.add_argument("--push-state", action="store_true")
-    parser.add_argument("--pull-state", action="store_true")
-    parser.add_argument("--push-draft", action="store_true")
-    parser.add_argument("--pull-draft", action="store_true")
-    parser.add_argument("--cleanup-daily", action="store_true")
-    parser.add_argument("--cleanup-draft-media", action="store_true")
-    args = parser.parse_args()
-    if args.push_branding:
-        push_branding()
-    if args.pull_branding:
-        pull_branding()
-    if args.push_state:
-        push_state()
-    if args.pull_state:
-        pull_state()
-    if args.push_draft:
-        push_draft()
-    if args.pull_draft:
-        pull_draft()
-    if args.cleanup_daily:
-        cleanup_daily()
-    if args.cleanup_draft_media:
-        cleanup_draft_media()
+    main()
