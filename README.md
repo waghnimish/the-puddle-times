@@ -88,7 +88,7 @@ uv run python publish.py --target all --privacy public
 
 ## Automated Cloud Ops (GitHub Actions + Cloudflare + Telegram)
 
-- **Daily Schedule:** `.github/workflows/daily_digest.yml` runs daily at **5:47 PM IST (`17 12 * * *` UTC)** with cached `uv` wheels and HuggingFace (`MiniLM` + `CLIP`) weights.
+- **Daily Schedule:** Cloudflare Cron Trigger (`cloudflare/wrangler.toml`) dispatches `.github/workflows/daily_digest.yml` daily at **5:47 PM IST (`17 12 * * *` UTC)**. GitHub Actions runs the pipeline with cached `uv` wheels and HuggingFace (`MiniLM` + `CLIP`) weights.
 - **Interactive Telegram Gates & Slash Commands:** `cloudflare/telegram_worker.js` dispatches workflow runs from `/run`, `/stage1..4`, `/gate1..3`, `/rerender`, or `/publish`.
 - **Zero-Egress State & Checkpoints:** `r2_sync.py` persists `feedback.json`, `script_feedback.json`, `seen_urls.json`, and interrupted draft checkpoints (`script.md`, `story_*.wav`, `.sha256` sidecars, `publish_receipt.json`) in Cloudflare R2.
 
