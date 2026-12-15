@@ -193,28 +193,41 @@ class TestStage4Formatting(unittest.TestCase):
                 mock_r2.assert_not_called()
                 self.assertEqual(mock_post.call_args_list[0].kwargs["data"]["thumb_offset"], "6000")
 
-    def test_retire_reviewed_urls_marks_all_candidates_and_published(self):
+    def test_retire_reviewed_urls_marks_published_and_bad_fit_only(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             cand_path = tmp / "candidates.json"
             meta_path = tmp / "script_meta.json"
+            fb_path = tmp / "feedback.json"
             cand_path.write_text(
-                json.dumps({"candidates": [{"url": "https://a.com/1"}, {"url": "https://a.com/2"}]}),
+                json.dumps({"candidates": [{"url": "https://a.com/runner-up"}, {"url": "https://a.com/2"}]}),
                 encoding="utf-8",
             )
             meta_path.write_text(
                 json.dumps({"stories": [{"url": "https://a.com/2"}, {"url": "https://a.com/3"}]}),
                 encoding="utf-8",
             )
+            fb_path.write_text(
+                json.dumps({
+                    "feedback": [
+                        {"url": "https://a.com/bad", "decision": "x"},
+                        {"url": "https://a.com/runner-up", "decision": "n"},
+                    ]
+                }),
+                encoding="utf-8",
+            )
             with (
                 patch("publish.load_seen_urls", return_value={}),
                 patch("publish.save_seen_urls") as mock_save,
             ):
-                retired = publish.retire_reviewed_urls(candidates_path=cand_path, meta_path=meta_path)
+                retired = publish.retire_reviewed_urls(
+                    candidates_path=cand_path, meta_path=meta_path, feedback_path=fb_path
+                )
                 self.assertEqual(retired, 3)
                 mock_save.assert_called_once()
                 saved_list = mock_save.call_args.args[1]
-                self.assertEqual(saved_list, ["https://a.com/1", "https://a.com/2", "https://a.com/3"])
+                self.assertEqual(saved_list, ["https://a.com/2", "https://a.com/3", "https://a.com/bad"])
+                self.assertNotIn("https://a.com/runner-up", saved_list)
 
     def test_design_system_load_font_prefers_bundled_r2_fonts(self):
         font_file = Path("assets/branding/fonts/Charter.ttc")

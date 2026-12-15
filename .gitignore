@@ -33,6 +33,7 @@ assets/images/story_*
 test_mac.wav
 test_tts.mp3
 test_tts.wav
+*.webm
 
 # Regenerable branding frame caches & cloud-hosted branding media (Cloudflare R2)
 assets/branding/ripple_cycle/

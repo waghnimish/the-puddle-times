@@ -65,6 +65,16 @@ def run_pipeline() -> None:
     # Stage 1d: Two-Pass Top-10 slate selection
     top_candidates = select_top_slate(scored, top_n=top_n, max_per_outlet=2)
 
+    # Thin climate-day safeguard: widen scrape window to 48h if < 5 qualifying climate stories
+    if len(top_candidates) < 5:
+        logger.info(f"\n⚠️  Only {len(top_candidates)} qualifying climate stories in 24h; widening to 48h...")
+        articles_48 = scrape_all(timeframe_hours=48, min_articles=20, use_seen_cache=True)
+        if len(articles_48) > len(articles):
+            articles = articles_48
+            unique_events = deduplicate(articles, lexical_threshold=dedup_threshold)
+            scored = score_all(unique_events)
+            top_candidates = select_top_slate(scored, top_n=top_n, max_per_outlet=2)
+
     output = {
         "generated_at": run_start.isoformat(),
         "total_scraped": len(articles),

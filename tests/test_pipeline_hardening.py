@@ -528,6 +528,17 @@ class TestPipelineHardening(unittest.TestCase):
             self.assertEqual(mock_st.call_count, 2)
         text_embedder._CLIP_MODEL = None
 
+    def test_build_research_prompt_uses_actual_story_count(self):
+        import research_script
+
+        stories = [
+            {"title": f"Climate Story {i}", "source_name": "Grist", "url": f"https://ex.com/{i}", "content": "Text"}
+            for i in range(1, 5)
+        ]
+        prompt = research_script.build_research_prompt(stories, [])
+        self.assertIn("APPROVED 4 STORIES:", prompt)
+        self.assertNotIn("APPROVED 5 STORIES:", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

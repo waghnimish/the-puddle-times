@@ -538,20 +538,14 @@ def upload_facebook(video_path: Path, meta_info: dict, video_url: str | None = N
 def retire_reviewed_urls(
     candidates_path: Path = CANDIDATES_FILE,
     meta_path: Path = META_FILE,
+    feedback_path: Path = Path("feedback.json"),
 ) -> int:
     """
-    Mark ALL reviewed Gate 1 candidate URLs (both approved and skipped/bad-fit)
-    plus published story URLs as seen in seen_urls.json strictly after publish succeeds.
+    Mark published story URLs (from script_meta.json) and explicitly bad-fit ('x')
+    Gate 1 URLs (from feedback.json) as seen in seen_urls.json strictly after
+    publish succeeds. Unpicked 'n' runners-up remain available for thin days.
     """
     urls_to_retire: list[str] = []
-    if candidates_path.exists():
-        try:
-            c_data = json.loads(candidates_path.read_text(encoding="utf-8"))
-            for item in c_data.get("candidates", []):
-                if item.get("url"):
-                    urls_to_retire.append(item["url"])
-        except Exception:
-            pass
     if meta_path.exists():
         try:
             m_data = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -561,10 +555,20 @@ def retire_reviewed_urls(
         except Exception:
             pass
 
+    if feedback_path.exists():
+        try:
+            f_data = json.loads(feedback_path.read_text(encoding="utf-8"))
+            # Check recent feedback entries; only retire explicit bad fits ('x')
+            for entry in (f_data.get("feedback") or [])[-20:]:
+                if entry.get("decision") == "x" and entry.get("url"):
+                    urls_to_retire.append(entry["url"])
+        except Exception:
+            pass
+
     unique_urls = list(dict.fromkeys(urls_to_retire))
     if unique_urls:
         save_seen_urls(load_seen_urls(), unique_urls)
-        logger.info(f"Marked {len(unique_urls)} reviewed/published candidate URL(s) as seen.")
+        logger.info(f"Marked {len(unique_urls)} published/bad-fit URL(s) as seen.")
     return len(unique_urls)
 
 

@@ -69,6 +69,29 @@ class TestStage1Pipeline(unittest.TestCase):
         self.assertNotIn("https://b.com/low", urls)
         self.assertIn("https://b.com/valid", urls)
 
+    def test_select_top_slate_thin_day_tier2_uses_eco_grounding_floor(self):
+        pillars = list(PILLAR_ANCHORS.keys())
+        articles = [
+            {
+                "url": "https://eco.com/tier2",
+                "source_name": "EcoOutlet",
+                "pillar": pillars[0],
+                "score": 45,
+                "score_breakdown": {"core_merit": 14.0, "eco_grounding": 0.30},
+            },
+            {
+                "url": "https://noise.com/general",
+                "source_name": "GeneralNews",
+                "pillar": pillars[1],
+                "score": 44,
+                "score_breakdown": {"core_merit": 15.0, "eco_grounding": 0.10},
+            },
+        ]
+        slate = select_top_slate(articles, top_n=10, min_pillar_floor=38, max_per_outlet=2)
+        urls = [a["url"] for a in slate]
+        self.assertIn("https://eco.com/tier2", urls)
+        self.assertNotIn("https://noise.com/general", urls)
+
 
 if __name__ == "__main__":
     unittest.main()

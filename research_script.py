@@ -182,7 +182,7 @@ def load_script_feedback(n: int = 4) -> str:
 
 
 def build_research_prompt(stories: list[dict], broader_headlines: list[str]) -> str:
-    blocks = ["APPROVED 5 STORIES:\n"]
+    blocks = [f"APPROVED {len(stories)} STORIES:\n"]
     for i, story in enumerate(stories, 1):
         content = (story.get("content") or story.get("summary") or "")[:3500]
         blocks.append(textwrap.dedent(f"""
@@ -532,11 +532,10 @@ def write_script():
         sys.exit(1)
 
     stories = json.loads(SHORTLIST_FILE.read_text(encoding="utf-8"))
-    if len(stories) < 5:
-        logger.warning(f"Found only {len(stories)} stories in shortlist. Filling remaining slots.")
-        while len(stories) < 5:
-            stories.append({"title": "[Placeholder Story]", "source_name": "N/A", "content": ""})
-    elif len(stories) > 5:
+    if not stories:
+        logger.error("shortlist.json is empty. Run Gate 1 first.")
+        sys.exit(1)
+    if len(stories) > 5:
         stories = stories[:5]
 
     broader_headlines = []
@@ -551,7 +550,7 @@ def write_script():
         except Exception:
             pass
 
-    logger.info("🔍 Researching 5 stories with Google Search Grounding...")
+    logger.info(f"🔍 Researching {len(stories)} stories with Google Search Grounding...")
     client = genai.Client(api_key=api_key)
     prompt = build_research_prompt(stories, broader_headlines)
 

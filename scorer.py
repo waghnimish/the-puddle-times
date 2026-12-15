@@ -517,13 +517,15 @@ def select_top_slate(
     selected_urls: set[str] = set()
     outlet_counts: dict[str, int] = {}
 
-    def _can_pick(art: dict) -> bool:
+    def _can_pick(art: dict, min_core_merit: float = 18.0, min_eco: float = 0.0, outlet_cap: int = max_per_outlet) -> bool:
         url = art.get("url", "")
         src = art.get("source_name", "Unknown")
         bd = art.get("score_breakdown") or {}
-        if bd.get("core_merit", 0) < 18.0:
+        if bd.get("core_merit", 0) < min_core_merit:
             return False
-        return url not in selected_urls and outlet_counts.get(src, 0) < max_per_outlet
+        if bd.get("eco_grounding", 0.0) < min_eco:
+            return False
+        return url not in selected_urls and outlet_counts.get(src, 0) < outlet_cap
 
     def _pick(art: dict) -> None:
         selected.append(art)
@@ -546,6 +548,14 @@ def select_top_slate(
             break
         if _can_pick(art):
             _pick(art)
+
+    # Pass 3 (Thin-day fallback): Relax core_merit to 12.0 ONLY with strong eco_grounding >= 0.25
+    if len(selected) < top_n:
+        for art in articles:
+            if len(selected) >= top_n:
+                break
+            if _can_pick(art, min_core_merit=12.0, min_eco=0.25, outlet_cap=max_per_outlet + 1):
+                _pick(art)
 
     selected.sort(key=lambda a: a.get("score", 0), reverse=True)
     return selected
