@@ -80,15 +80,55 @@ def send_text(token: str, chat_id: str, text: str) -> None:
         _tg_call(token, "sendMessage", data={"chat_id": chat_id, "text": chunk, "disable_web_page_preview": "true"})
 
 
+TELEGRAM_MAX_VIDEO_BYTES = 48 * 1024 * 1024  # Bot API limit is 50 MB
+
+
+def _make_telegram_preview(video_path: Path) -> Path:
+    """Create a lightweight 720p preview MP4 for Telegram without altering the publish master."""
+    preview_path = video_path.with_name("tg_preview.mp4")
+    cmd = [
+        "ffmpeg", "-y", "-i", str(video_path),
+        "-vf", "scale=720:-2",
+        "-c:v", "libx264", "-crf", "28", "-preset", "veryfast",
+        "-c:a", "aac", "-b:a", "128k",
+        str(preview_path),
+    ]
+    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    return preview_path
+
+
 def send_video(token: str, chat_id: str, video_path: Path, caption: str) -> None:
-    with video_path.open("rb") as vf:
-        _tg_call(
-            token,
-            "sendVideo",
-            data={"chat_id": chat_id, "caption": caption[:1024], "supports_streaming": "true"},
-            files={"video": (video_path.name, vf, "video/mp4")},
-            timeout=180,
+    send_path = video_path
+    temp_preview: Path | None = None
+    size_bytes = video_path.stat().st_size
+    if size_bytes > TELEGRAM_MAX_VIDEO_BYTES:
+        logger.info(
+            f"Video {video_path.name} is {size_bytes / (1024 * 1024):.1f} MB (> 48 MB); "
+            "creating compressed Telegram preview..."
         )
+        try:
+            temp_preview = _make_telegram_preview(video_path)
+            send_path = temp_preview
+        except Exception as exc:
+            logger.warning(f"Could not compress Telegram preview: {exc}")
+
+    try:
+        with send_path.open("rb") as vf:
+            _tg_call(
+                token,
+                "sendVideo",
+                data={"chat_id": chat_id, "caption": caption[:1024], "supports_streaming": "true"},
+                files={"video": (send_path.name, vf, "video/mp4")},
+                timeout=180,
+            )
+    except Exception as exc:
+        logger.warning(f"Telegram sendVideo failed ({exc}); falling back to R2 preview link.")
+        from r2_sync import upload_file_to_r2
+        preview_url = upload_file_to_r2(send_path, "daily/tg_preview.mp4", content_type="video/mp4")
+        send_text(token, chat_id, f"{caption}\n\n▶️ Preview (full-res): {preview_url}")
+    finally:
+        if temp_preview is not None:
+            temp_preview.unlink(missing_ok=True)
 
 
 def disable_webhook_for_polling(token: str) -> int:

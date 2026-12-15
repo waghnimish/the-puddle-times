@@ -178,6 +178,36 @@ class TestTelegramGate(unittest.TestCase):
                 telegram_gate.main()
             mock_send.assert_called_once()
 
+    def test_send_video_compresses_oversized_preview_and_falls_back_to_r2(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            master = tmp / "daily_digest.mp4"
+            master.write_bytes(b"master")
+            preview = tmp / "tg_preview.mp4"
+            preview.write_bytes(b"small")
+
+            fake_stat = type("S", (), {"st_size": 55 * 1024 * 1024})()
+            with (
+                patch.object(Path, "stat", return_value=fake_stat),
+                patch("telegram_gate._make_telegram_preview", return_value=preview) as mock_comp,
+                patch("telegram_gate._tg_call") as mock_tg,
+            ):
+                telegram_gate.send_video("tok", "123", master, "Gate 3")
+                mock_comp.assert_called_once_with(master)
+                mock_tg.assert_called_once()
+
+            preview.write_bytes(b"small")
+            with (
+                patch.object(Path, "stat", return_value=fake_stat),
+                patch("telegram_gate._make_telegram_preview", return_value=preview),
+                patch("telegram_gate._tg_call", side_effect=RuntimeError("413")),
+                patch("r2_sync.upload_file_to_r2", return_value="https://r2.dev/tg_preview.mp4"),
+                patch("telegram_gate.send_text") as mock_txt,
+            ):
+                telegram_gate.send_video("tok", "123", master, "Gate 3")
+                mock_txt.assert_called_once()
+                self.assertIn("https://r2.dev/tg_preview.mp4", mock_txt.call_args.args[2])
+
     def test_gate1_v_and_gate2_regen_and_cancel_paths(self):
         candidates = {
             "candidates": [
