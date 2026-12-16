@@ -50,6 +50,7 @@ META_FILE = Path("script_meta.json")
 SCRIPT_FEEDBACK_FILE = Path("script_feedback.json")
 GEMINI_MODEL = "gemini-flash-lite-latest"
 MIN_CLIP_SCORE = 0.13
+VIDEO_TIEBREAKER_BONUS = 0.012
 
 SYSTEM_PROMPT = textwrap.dedent("""
     You are the research editor & scriptwriter for "The Puddle Times" (a 120-second vertical climate news digest).
@@ -59,7 +60,11 @@ SYSTEM_PROMPT = textwrap.dedent("""
     1. For each of the 5 stories, write:
        - `headline`: Crisp, factual headline (<= 11 words) for the on-screen card.
        - `vo_text`: Tight, punchy, objective journalistic narration (~46-52 words, 3 crisp sentences, targeting ~17-18s spoken runtime). Pack in concrete findings, figures, and real-world impacts from the story—never use vague filler like "tracks rapid environmental changes" or "poses a clear danger." Ground systemic critique in facts, policy, and accountability; avoid slogans or preaching.
-       - `broll_queries`: An array of EXACTLY 3 two-word concrete visual noun pairs—one aligned to each sentence beat of `vo_text` (e.g. ["fishing trawler", "sea ice", "penguin colony"] or ["flooded highway", "storm clouds", "mudslide road"]). Each query MUST be strictly 2 physical, photographable words so stock search engines match reliably. Never use abstract words like "evidence", "policy", "research", "crisis", "impact", or "years".
+       - `broll_queries`: An array of EXACTLY 3 two-word concrete, photographable noun pairs—one aligned to each sentence beat of `vo_text`. Follow these visual journalism rules:
+         1. Depict the actual physical landscape, ecosystem, weather event, infrastructure, or affected human environment of that sentence beat.
+         2. Never use institutional or author-association props (do not query antennas, laboratories, microscopes, or computer screens just because NASA, a university, or researchers conducted the study—show the physical Earth system or community being studied).
+         3. Avoid ambiguous everyday object homonyms or literal metaphors that carry clinical/domestic meanings on stock sites; anchor queries in outdoor environmental, agricultural, civic, or industrial nouns (e.g., prefer "parched farmland" or "heatwave sun" over "thermometer reading", "grocery aisle" over "empty shelf").
+         Never use abstract words like "evidence", "policy", "research", "crisis", "impact", or "years".
     2. Select `key_stat` — whichever single climate metric or data point is MOST SIGNIFICANT today globally (it does NOT need to come from the 5 digest stories; it may come from broader today's climate headlines or verified telemetry). Do NOT pick atmospheric CO2 ppm, ocean surface temperature anomaly, Arctic sea ice extent, or sea level rise, as those already appear in the live telemetry grid below:
        - `number`: Short bold figure (e.g. "4x", "+1.52 C", "30%", "$7B")
        - `description`: 1 crisp sentence explaining why it matters (<= 18 words)
@@ -293,18 +298,22 @@ def _download_thumb(url: str) -> Image.Image | None:
         return None
 
 
+def _is_video_media(url: str) -> bool:
+    return url.lower().split("?")[0].endswith((".mp4", ".mov", ".webm"))
+
+
 def _rank_candidates_with_clip(
     candidates: list[tuple[str, str]],
     positive_prompt: str,
     exclude_urls: set[str],
     max_items: int = 1,
     min_score: float = MIN_CLIP_SCORE,
+    video_bonus: float = VIDEO_TIEBREAKER_BONUS,
 ) -> list[str]:
     """
     Given [(media_url, thumb_url), ...], fetch thumbnails concurrently and rank
     their actual pixels with local CLIP against `positive_prompt`, rejecting
-    off-topic / homonym / aesthetic-mismatch visuals below `min_score` so
-    Pixabay cleanly falls through to Wikimedia Commons when needed.
+    visuals below `min_score` and applying a tiny `video_bonus` tie-breaker.
     """
     filtered = [(m_url, t_url) for m_url, t_url in candidates if m_url and m_url not in exclude_urls]
     if not filtered:
@@ -321,16 +330,13 @@ def _rank_candidates_with_clip(
 
     try:
         scores = score_images_with_clip([im for _, im in valid_pairs], positive_prompt=positive_prompt)
-        ranked = [
-            url
-            for url, sc in sorted(
-                zip([u for u, _ in valid_pairs], scores),
-                key=lambda pair: pair[1],
-                reverse=True,
-            )
+        passing = [
+            (url, sc + (video_bonus if _is_video_media(url) else 0.0))
+            for (url, _), sc in zip(valid_pairs, scores)
             if sc >= min_score
         ]
-        return ranked[:max_items]
+        passing.sort(key=lambda pair: pair[1], reverse=True)
+        return [url for url, _ in passing[:max_items]]
     except Exception as exc:
         logger.warning(f"CLIP visual ranking fallback to default order: {exc}")
         return [u for u, _ in valid_pairs[:max_items]]
@@ -350,14 +356,12 @@ def _pixabay_thumb_url(hit: dict, chosen_vid: dict) -> str:
     return ""
 
 
-def _fetch_pixabay_broll(
+def _collect_pixabay_candidates(
     query: str,
     api_key: str,
-    positive_prompt: str,
     exclude_urls: set[str],
-    max_items: int = 1,
-) -> list[str]:
-    """Fetch royalty-free HD B-roll MP4 URLs from Pixabay, pixel-ranked by local CLIP."""
+) -> list[tuple[str, str]]:
+    """Collect raw (mp4_url, thumb_url) candidates from Pixabay film search."""
     if not api_key or not query:
         return []
     try:
@@ -375,33 +379,35 @@ def _fetch_pixabay_broll(
         )
         if not r.ok:
             return []
-        bad_tags = (
-            "cooking", "kitchen", "pot", "food", "coffee", "tea", "soup",
-            "candle", "fireworks", "new year", "party", "confetti", "celebration",
-            "campfire", "fireplace", "bbq", "grill",
-        )
         candidates: list[tuple[str, str]] = []
         for hit in r.json().get("hits", []):
-            tags_low = (hit.get("tags") or "").lower()
-            if any(bt in tags_low for bt in bad_tags):
-                continue
             vids = hit.get("videos") or {}
             chosen = vids.get("medium") or vids.get("small") or vids.get("large") or {}
             url = chosen.get("url")
             if url and url not in exclude_urls:
                 candidates.append((url, _pixabay_thumb_url(hit, chosen)))
-        return _rank_candidates_with_clip(candidates, positive_prompt, exclude_urls, max_items=max_items)
+        return candidates
     except Exception:
         return []
 
 
-def _fetch_wikimedia_images(
+def _fetch_pixabay_broll(
     query: str,
-    positive_prompt: str = "",
-    exclude_urls: set[str] | None = None,
+    api_key: str,
+    positive_prompt: str,
+    exclude_urls: set[str],
     max_items: int = 1,
 ) -> list[str]:
-    """Fetch free CC/public-domain photos from Wikimedia Commons (0 API key), pixel-ranked by CLIP."""
+    """Fetch royalty-free HD B-roll MP4 URLs from Pixabay, pixel-ranked by local CLIP."""
+    candidates = _collect_pixabay_candidates(query, api_key, exclude_urls)
+    return _rank_candidates_with_clip(candidates, positive_prompt, exclude_urls, max_items=max_items)
+
+
+def _collect_wikimedia_candidates(
+    query: str,
+    exclude_urls: set[str] | None = None,
+) -> list[tuple[str, str]]:
+    """Collect raw (image_url, thumb_url) candidates from Wikimedia Commons."""
     if not query:
         return []
     excl = exclude_urls or set()
@@ -434,10 +440,22 @@ def _fetch_wikimedia_images(
             u = info.get("thumburl") or info.get("url")
             if u and u not in excl and mime in ("image/jpeg", "image/png") and w >= 600 and h >= 400:
                 candidates.append((u, u))
-        prompt = positive_prompt or f"Documentary news photo of {query}"
-        return _rank_candidates_with_clip(candidates, prompt, excl, max_items=max_items)
+        return candidates
     except Exception:
         return []
+
+
+def _fetch_wikimedia_images(
+    query: str,
+    positive_prompt: str = "",
+    exclude_urls: set[str] | None = None,
+    max_items: int = 1,
+) -> list[str]:
+    """Fetch free CC/public-domain photos from Wikimedia Commons (0 API key), pixel-ranked by CLIP."""
+    excl = exclude_urls or set()
+    candidates = _collect_wikimedia_candidates(query, excl)
+    prompt = positive_prompt or f"Documentary news photojournalism: {query}"
+    return _rank_candidates_with_clip(candidates, prompt, excl, max_items=max_items)
 
 
 def _split_vo_sentences(vo_text: str) -> list[str]:
@@ -445,12 +463,26 @@ def _split_vo_sentences(vo_text: str) -> list[str]:
     return sents or [vo_text]
 
 
+def _pool_and_rank_beat(
+    query: str,
+    pixabay_key: str,
+    clip_prompt: str,
+    seen_urls: set[str],
+) -> list[str]:
+    """Gather Pixabay MP4s and Wikimedia photos concurrently and rank head-to-head."""
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_pix = pool.submit(_collect_pixabay_candidates, query, pixabay_key, seen_urls)
+        f_wiki = pool.submit(_collect_wikimedia_candidates, query, seen_urls)
+        combined = f_pix.result() + f_wiki.result()
+    return _rank_candidates_with_clip(combined, clip_prompt, seen_urls, max_items=1)
+
+
 def enrich_story_images(stories: list[dict]) -> list[list[str]]:
     """
     Build up to 3 beat-aligned visuals per story:
       1. Clean article/alternate-source editorial photos (<figure>/<article>/og:image only).
-      2. For remaining slots among the 3 story beats, fetch 1 CLIP-ranked visual per beat
-         (Pixabay MP4 first -> Wikimedia Commons photo second).
+      2. For remaining slots, pool Pixabay MP4s + Wikimedia Commons photos head-to-head
+         and rank pixels against the story journalism (never echoing b_query).
     """
     pixabay_key = os.getenv("PIXABAY_API_KEY", "").strip()
     all_images: list[list[str]] = []
@@ -488,28 +520,18 @@ def enrich_story_images(stories: list[dict]) -> list[list[str]]:
             max_items=min(3, len(raw_article_imgs)),
         )
         seen_urls = set(imgs)
+        fallback_q = _fallback_beat_queries(headline)[0]
 
         # Fill remaining slots beat-by-beat so each ~6s cut advances with the narration
-        start_beat = len(imgs)
-        for beat_idx in range(start_beat, 3):
+        for beat_idx in range(len(imgs), 3):
             b_query = beat_queries[beat_idx]
             b_sent = vo_sents[min(beat_idx, len(vo_sents) - 1)] if vo_sents else headline
-            clip_prompt = f"Documentary news footage of {b_query}. {b_sent}"
+            clip_prompt = f"Documentary news photojournalism: {headline}. {b_sent}"
 
-            picked = _fetch_pixabay_broll(
-                b_query,
-                pixabay_key,
-                positive_prompt=clip_prompt,
-                exclude_urls=seen_urls,
-                max_items=1,
-            )
-            if not picked:
-                picked = _fetch_wikimedia_images(
-                    b_query,
-                    positive_prompt=clip_prompt,
-                    exclude_urls=seen_urls,
-                    max_items=1,
-                )
+            picked = _pool_and_rank_beat(b_query, pixabay_key, clip_prompt, seen_urls)
+            if not picked and fallback_q != b_query:
+                picked = _pool_and_rank_beat(fallback_q, pixabay_key, clip_prompt, seen_urls)
+
             for u in picked:
                 if u not in seen_urls:
                     imgs.append(u)
@@ -518,6 +540,68 @@ def enrich_story_images(stories: list[dict]) -> list[list[str]]:
         all_images.append(imgs[:3])
 
     return all_images
+
+
+def patch_script_broll(
+    script_text: str,
+    story_num: int,
+    visual_count: int,
+    broll_queries: list[str],
+) -> tuple[str, bool]:
+    """Update Story N's metadata italics line (*Source: ... | Visuals: X | B-Roll: ...*)."""
+    pattern = re.compile(
+        rf"(^##\s+\[[^\]]+\]\s+Story\s+{story_num}:[^\n]*\n\*Source:\s*([^|\n*]+?)(?:\s*\|[^\n*]*)?\*)",
+        re.MULTILINE,
+    )
+    m = pattern.search(script_text)
+    if not m:
+        return script_text, False
+    src_name = m.group(2).strip()
+    broll_display = " · ".join(broll_queries)
+    new_meta_line = f"*Source: {src_name}  |  Visuals: {visual_count}" + (
+        f"  |  B-Roll: {broll_display}*" if broll_display else "*"
+    )
+    header_line = m.group(1).splitlines()[0]
+    updated = pattern.sub(f"{header_line}\n{new_meta_line}", script_text, count=1)
+    return updated, True
+
+
+def refresh_story_broll(
+    story_num: int,
+    raw_queries: list[str],
+    script_path: Path = SCRIPT_FILE,
+    meta_path: Path = META_FILE,
+) -> tuple[list[str], list[str]]:
+    """Re-fetch and CLIP-rank visuals for Story N using new queries (0 LLM tokens)."""
+    if not meta_path.exists():
+        raise ValueError("script_meta.json not found.")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    stories = meta.get("stories") or []
+    if story_num < 1 or story_num > len(stories):
+        raise ValueError(f"Story {story_num} not found (valid: 1–{len(stories)}).")
+
+    target = dict(stories[story_num - 1])
+    target["broll_queries"] = raw_queries
+    target["image_urls"] = []
+    norm_queries = _normalize_beat_queries(target)
+    target["broll_queries"] = norm_queries
+
+    new_urls = enrich_story_images([target])[0]
+    stories[story_num - 1]["broll_queries"] = norm_queries
+    stories[story_num - 1]["image_urls"] = new_urls
+    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    if script_path.exists():
+        patched, ok = patch_script_broll(
+            script_path.read_text(encoding="utf-8"),
+            story_num,
+            len(new_urls),
+            norm_queries,
+        )
+        if ok:
+            script_path.write_text(patched, encoding="utf-8")
+
+    return norm_queries, new_urls
 
 
 def write_script():
@@ -622,7 +706,7 @@ def write_script():
     ]
 
     enriched_stories = []
-    for idx in range(5):
+    for idx in range(len(stories)):
         orig = stories[idx]
         ai_item = ai_stories[idx] if idx < len(ai_stories) else {}
         headline = (ai_item.get("headline") or orig.get("title", "")).strip()

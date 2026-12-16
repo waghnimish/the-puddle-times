@@ -243,6 +243,36 @@ class TestTelegramGate(unittest.TestCase):
                     telegram_gate.run_gate2_telegram("tok", "123", 1)
                 mock_sub.assert_called_once()
 
+    def test_gate2_broll_override_valid_and_invalid_story(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script_path = Path(tmpdir) / "script.md"
+            script_path.write_text("## [0:05 - 0:24] Story 1: T\n*Source: NPR*\n\nBody.\n\n---\n", encoding="utf-8")
+            with (
+                patch.object(telegram_gate, "SCRIPT_FILE", script_path),
+                patch("telegram_gate.disable_webhook_for_polling", return_value=0),
+                patch("telegram_gate.send_text") as mock_send,
+                patch(
+                    "telegram_gate.refresh_story_broll",
+                    side_effect=[
+                        (["old forest", "tree canopy", "peat bog"], ["https://1.jpg", "https://2.jpg", "https://3.jpg"]),
+                        ValueError("Story 9 not found"),
+                    ],
+                ) as mock_ref,
+                patch(
+                    "telegram_gate.poll_reply",
+                    side_effect=[
+                        ("broll 1: old forest, tree canopy, peat bog", 1),
+                        ("broll 9: invalid story", 2),
+                        ("ok", 3),
+                    ],
+                ),
+            ):
+                telegram_gate.run_gate2_telegram("tok", "123", 1)
+                self.assertEqual(mock_ref.call_count, 2)
+                sent_msgs = [c.args[2] for c in mock_send.call_args_list]
+                self.assertTrue(any("Updated Story 1 B-Roll (3 visuals): old forest · tree canopy · peat bog" in m for m in sent_msgs))
+                self.assertTrue(any("Could not update Story 9 B-Roll" in m for m in sent_msgs))
+
 
 if __name__ == "__main__":
     unittest.main()

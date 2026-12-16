@@ -156,8 +156,8 @@ class TestPipelineHardening(unittest.TestCase):
                 resp.json.return_value = wiki_json
             return resp
 
-        # Pixabay candidate scores 0.07 (< 0.13 -> rejected), Wikimedia candidate scores 0.22 (>= 0.13 -> accepted)
-        score_seq = [[0.07], [0.22], [0.06], [0.24], [0.05], [0.20]]
+        # Head-to-head pooled scoring: Pixabay (0.07 < 0.13) vs Wikimedia (0.22 >= 0.13)
+        score_seq = [[0.07, 0.22], [0.06], [0.06], [0.05], [0.05]]
         with (
             patch.dict("os.environ", {"PIXABAY_API_KEY": "fake_key"}),
             patch("research_script.requests.get", side_effect=fake_get),
@@ -427,10 +427,11 @@ class TestPipelineHardening(unittest.TestCase):
         }
         dummy_img = Image.new("RGB", (200, 150))
         with (
+            patch.dict("os.environ", {"PIXABAY_API_KEY": ""}),
             patch("research_script.fetch_article_data", return_value=(story["url"], "text", ["https://img.example/a.jpg", "https://img.example/b.jpg"], None)),
             patch("research_script._download_thumb", return_value=dummy_img),
-            patch("research_script.score_images_with_clip", return_value=[0.18, 0.25]),
-            patch("research_script._fetch_wikimedia_images", return_value=["https://wiki.example/c.jpg"]),
+            patch("research_script.score_images_with_clip", side_effect=[[0.18, 0.25], [0.22]]),
+            patch("research_script._collect_wikimedia_candidates", return_value=[("https://wiki.example/c.jpg", "https://wiki.example/c.jpg")]),
         ):
             enriched = research_script.enrich_story_images([story])
         self.assertEqual(
@@ -484,10 +485,10 @@ class TestPipelineHardening(unittest.TestCase):
         }
         with (
             patch("research_script.requests.get", return_value=pix_resp),
-            patch("research_script._rank_candidates_with_clip", side_effect=lambda cands, *a, **kw: [c[0] for c in cands]) as mock_rank,
+            patch("research_script._rank_candidates_with_clip", side_effect=lambda cands, *a, **kw: [c[0] for c in cands][:1]) as mock_rank,
         ):
             picked = research_script._fetch_pixabay_broll("monsoon rain", "key", "rain street", set())
-            self.assertEqual(picked, ["https://cdn.pixabay.com/rain.mp4"])
+            self.assertEqual(picked, ["https://cdn.pixabay.com/pot.mp4"])
             mock_rank.assert_called_once()
 
     def test_fetch_wikimedia_images_parses_pages_and_filters_excluded(self):
@@ -538,6 +539,97 @@ class TestPipelineHardening(unittest.TestCase):
         prompt = research_script.build_research_prompt(stories, [])
         self.assertIn("APPROVED 4 STORIES:", prompt)
         self.assertNotIn("APPROVED 5 STORIES:", prompt)
+
+    def test_clip_prompt_decoupled_from_bquery_tiebreaker_and_headline_fallback(self):
+        from PIL import Image
+        import research_script
+
+        dummy_img = Image.new("RGB", (200, 150))
+        # Near-tie: MP4 (0.20 + 0.012 = 0.212) beats JPG (0.205)
+        with (
+            patch("research_script._download_thumb", return_value=dummy_img),
+            patch("research_script.score_images_with_clip", return_value=[0.205, 0.20]),
+        ):
+            tie_win = research_script._rank_candidates_with_clip(
+                [("https://wiki.example/a.jpg", "https://wiki.example/a.jpg"), ("https://pix.example/b.mp4", "https://pix.example/b.jpg")],
+                positive_prompt="Documentary news photojournalism: Heatwave",
+                exclude_urls=set(),
+                max_items=1,
+            )
+            self.assertEqual(tie_win, ["https://pix.example/b.mp4"])
+
+        # Decoupled prompt (must NOT echo b_query) + headline fallback when beat query returns empty
+        story = {
+            "headline": "Glacier Melt Accelerates In Greenland",
+            "vo_text": "Ice loss accelerates. Coastal tides rise. Towns adapt.",
+            "broll_queries": ["thermometer reading", "empty shelf", "satellite dish"],
+            "image_urls": [],
+        }
+        seen_prompts = []
+
+        def fake_pool(query, pix_key, clip_prompt, seen_urls):
+            seen_prompts.append((query, clip_prompt))
+            if query == "thermometer reading":
+                return []  # Triggers headline fallback!
+            return [f"https://wiki.example/{query.replace(' ', '_')}.jpg"]
+
+        with (
+            patch.dict("os.environ", {"PIXABAY_API_KEY": "k"}),
+            patch("research_script._pool_and_rank_beat", side_effect=fake_pool),
+        ):
+            enriched = research_script.enrich_story_images([story])
+
+        self.assertEqual(len(enriched[0]), 3)
+        expected_fallback = research_script._fallback_beat_queries(story["headline"])[0]
+        self.assertTrue(any(q == expected_fallback for q, _ in seen_prompts))
+        for bq, cp in seen_prompts:
+            self.assertIn("Glacier Melt Accelerates In Greenland", cp)
+            if bq in story["broll_queries"]:
+                self.assertNotIn(bq, cp)
+
+    def test_patch_script_broll_and_refresh_story_broll(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        import research_script
+
+        sample_md = (
+            "## [0:05 - 0:24] Story 1: Glacier Melt\n"
+            "*Source: Grist  |  Visuals: 2  |  B-Roll: old one · old two*\n\n"
+            "Narration text.\n\n---\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            sp = tmp / "script.md"
+            mp = tmp / "script_meta.json"
+            sp.write_text(sample_md, encoding="utf-8")
+            mp.write_text(
+                json.dumps({
+                    "stories": [
+                        {
+                            "index": 1,
+                            "headline": "Glacier Melt",
+                            "source_name": "Grist",
+                            "vo_text": "Ice melts.",
+                            "broll_queries": ["old one", "old two"],
+                            "image_urls": ["https://old.jpg"],
+                        }
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            with patch("research_script.enrich_story_images", return_value=[["https://new1.jpg", "https://new2.mp4", "https://new3.jpg"]]):
+                norm_qs, new_urls = research_script.refresh_story_broll(
+                    1, ["ice shelf", "arctic sea", "glacier cliff"], script_path=sp, meta_path=mp
+                )
+            self.assertEqual(norm_qs, ["ice shelf", "arctic sea", "glacier cliff"])
+            self.assertEqual(len(new_urls), 3)
+            self.assertIn("Visuals: 3  |  B-Roll: ice shelf · arctic sea · glacier cliff*", sp.read_text(encoding="utf-8"))
+            updated_meta = json.loads(mp.read_text(encoding="utf-8"))
+            self.assertEqual(updated_meta["stories"][0]["image_urls"], new_urls)
+
+            with self.assertRaises(ValueError):
+                research_script.refresh_story_broll(9, ["ice shelf"], script_path=sp, meta_path=mp)
 
 
 if __name__ == "__main__":

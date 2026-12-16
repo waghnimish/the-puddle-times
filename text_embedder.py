@@ -64,7 +64,7 @@ def encode_texts(texts: list[str], batch_size: int = 32) -> np.ndarray:
 def score_images_with_clip(
     images: list[Image.Image],
     positive_prompt: str,
-    negative_prompt: str = "neon cyberpunk sci-fi 3d render cartoon illustration party kitchen",
+    negative_prompt: str = "cartoon illustration 3d render anime vector clipart infographic text chart watermark logo",
     neg_weight: float = 0.35,
 ) -> list[float]:
     """

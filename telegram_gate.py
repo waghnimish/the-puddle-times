@@ -31,6 +31,7 @@ from gate1 import (
     load_feedback_store,
     save_feedback_store,
 )
+from research_script import patch_script_broll, refresh_story_broll
 
 logging.basicConfig(
     level=logging.INFO,
@@ -301,6 +302,7 @@ def run_gate2_telegram(token: str, chat_id: str, timeout_minutes: int) -> None:
         f"📝 GATE 2 — Script Review\n\n{SCRIPT_FILE.read_text(encoding='utf-8')}\n\n"
         "Reply with:\n• ok — approve & render audio/video\n"
         "• edit N: <new narration> — replace Story N text\n"
+        "• broll N: q1, q2, q3 — replace & re-fetch Story N visuals (0 tokens)\n"
         "• regen — regenerate script\n• q — cancel run"
     )
     send_text(token, chat_id, prompt)
@@ -324,10 +326,32 @@ def run_gate2_telegram(token: str, chat_id: str, timeout_minutes: int) -> None:
                     token,
                     chat_id,
                     f"⚠️ Script regeneration hit a temporary error (exit {exc.returncode}). "
-                    "Your current draft is untouched — reply `regen` to retry, `edit N: ...`, `ok`, or `q`.",
+                    "Your current draft is untouched — reply `regen` to retry, `edit N: ...`, `broll N: ...`, `ok`, or `q`.",
                 )
                 continue
-            send_text(token, chat_id, f"📝 Regenerated Script:\n\n{SCRIPT_FILE.read_text(encoding='utf-8')}\n\nReply `ok`, `edit N: ...`, `regen`, or `q`.")
+            send_text(
+                token,
+                chat_id,
+                f"📝 Regenerated Script:\n\n{SCRIPT_FILE.read_text(encoding='utf-8')}\n\n"
+                "Reply `ok`, `edit N: ...`, `broll N: q1, q2, q3`, `regen`, or `q`.",
+            )
+            continue
+
+        m_broll = re.match(r"^broll\s+(\d+)\s*:\s*(.+)$", raw, re.IGNORECASE | re.DOTALL)
+        if m_broll:
+            s_num = int(m_broll.group(1))
+            raw_qs = [q.strip() for q in re.split(r"[,·;]+", m_broll.group(2)) if q.strip()]
+            try:
+                norm_qs, urls = refresh_story_broll(s_num, raw_qs)
+                send_text(
+                    token,
+                    chat_id,
+                    f"🖼️ Updated Story {s_num} B-Roll ({len(urls)} visuals): {' · '.join(norm_qs)}. "
+                    "Reply `ok` to continue, or `edit`/`broll` again.",
+                )
+            except Exception as exc:
+                logger.warning(f"Gate 2 broll override failed for Story {s_num}: {exc}")
+                send_text(token, chat_id, f"⚠️ Could not update Story {s_num} B-Roll: {exc}")
             continue
 
         m = re.match(r"^edit\s+(\d+)\s*:\s*(.+)$", raw, re.IGNORECASE | re.DOTALL)
@@ -337,12 +361,12 @@ def run_gate2_telegram(token: str, chat_id: str, timeout_minutes: int) -> None:
             updated, ok = patch_script_story(SCRIPT_FILE.read_text(encoding="utf-8"), s_num, new_body)
             if ok:
                 SCRIPT_FILE.write_text(updated, encoding="utf-8")
-                send_text(token, chat_id, f"✏️ Updated Story {s_num}. Reply `ok` to continue, or `edit N: ...` again.")
+                send_text(token, chat_id, f"✏️ Updated Story {s_num}. Reply `ok` to continue, or `edit`/`broll` again.")
             else:
                 send_text(token, chat_id, f"Could not find Story {s_num} in script.md.")
             continue
 
-        send_text(token, chat_id, "Reply `ok`, `edit N: <new text>`, `regen`, or `q`.")
+        send_text(token, chat_id, "Reply `ok`, `edit N: <new text>`, `broll N: q1, q2, q3`, `regen`, or `q`.")
 
 
 def run_gate3_telegram(token: str, chat_id: str, timeout_minutes: int) -> None:
