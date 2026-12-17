@@ -717,6 +717,27 @@ class TestPipelineHardening(unittest.TestCase):
             res = research_script.enrich_story_images([s1, s2])
         self.assertEqual(len(set(res[0] + res[1])), 6)
 
+    def test_synthesize_script_json_skips_search_by_default_and_falls_back_model(self):
+        from unittest.mock import MagicMock
+        import research_script
+
+        ok_resp = MagicMock(text='{"stories": [], "key_stat": {"number": "1x"}}')
+        fake_client = MagicMock()
+        fake_client.models.generate_content.side_effect = [RuntimeError("429"), ok_resp]
+
+        with (
+            patch.dict("os.environ", {"ENABLE_SEARCH_GROUNDING": "false"}),
+            patch("time.sleep"),
+        ):
+            data, urls = research_script._synthesize_script_json(fake_client, "prompt")
+        self.assertEqual(data["key_stat"]["number"], "1x")
+        self.assertEqual(urls, [])
+        self.assertEqual(fake_client.models.generate_content.call_count, 2)
+        self.assertEqual(
+            fake_client.models.generate_content.call_args_list[1].kwargs["model"],
+            "gemini-3.5-flash-lite",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

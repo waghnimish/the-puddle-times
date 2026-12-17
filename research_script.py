@@ -650,6 +650,41 @@ def refresh_story_broll(
     return norm_queries, new_urls
 
 
+def _synthesize_script_json(client: genai.Client, prompt: str) -> tuple[dict, list[str]]:
+    """Synthesize script JSON, skipping Google Search Grounding unless ENABLE_SEARCH_GROUNDING=true."""
+    import time
+    use_search = os.getenv("ENABLE_SEARCH_GROUNDING", "false").lower() == "true"
+    if use_search:
+        try:
+            response = client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=[SYSTEM_PROMPT, prompt],
+                config=types.GenerateContentConfig(tools=[{"google_search": {}}], temperature=0.25),
+            )
+            urls = _gather_grounding_urls(response)
+            logger.info(f"✓ Grounded synthesis complete ({len(urls)} search sources referenced).")
+            return _extract_json_payload(response.text), urls
+        except Exception as exc:
+            logger.warning(f"Grounded synthesis failed ({exc}); falling back without search tool...")
+            time.sleep(5)
+
+    last_err: Exception | None = None
+    for idx, model_name in enumerate((GEMINI_MODEL, "gemini-3.5-flash-lite")):
+        if idx > 0:
+            time.sleep(2)
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=[SYSTEM_PROMPT, prompt],
+                config=types.GenerateContentConfig(temperature=0.25),
+            )
+            return _extract_json_payload(response.text), []
+        except Exception as exc:
+            last_err = exc
+            logger.warning(f"Synthesis failed on {model_name}: {exc}")
+    raise RuntimeError(f"All Gemini synthesis attempts failed: {last_err}")
+
+
 def write_script():
     load_dotenv()
     api_key = os.getenv("GEMINI_API_KEY", "")
@@ -683,28 +718,7 @@ def write_script():
     logger.info(f"🔍 Researching {len(stories)} stories with Google Search Grounding...")
     client = genai.Client(api_key=api_key)
     prompt = build_research_prompt(stories, broader_headlines)
-
-    try:
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=[SYSTEM_PROMPT, prompt],
-            config=types.GenerateContentConfig(
-                tools=[{"google_search": {}}],
-                temperature=0.25,
-            ),
-        )
-        data = _extract_json_payload(response.text)
-        grounding_urls = _gather_grounding_urls(response)
-        logger.info(f"✓ Grounded synthesis complete ({len(grounding_urls)} search sources referenced).")
-    except Exception as e:
-        logger.warning(f"Grounded synthesis failed ({e}); retrying without search tool...")
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=[SYSTEM_PROMPT, prompt],
-            config=types.GenerateContentConfig(temperature=0.25),
-        )
-        data = _extract_json_payload(response.text)
-        grounding_urls = []
+    data, grounding_urls = _synthesize_script_json(client, prompt)
 
     ai_stories = data.get("stories", [])
     for idx, orig in enumerate(stories):
