@@ -738,6 +738,146 @@ class TestPipelineHardening(unittest.TestCase):
             "gemini-3.5-flash-lite",
         )
 
+    def test_tts_pacing_waits_min_interval_between_sequential_calls(self):
+        from unittest.mock import MagicMock
+
+        with patch.object(generate_audio, "TTS_MIN_INTERVAL_SEC", 21.0):
+            with (
+                patch("generate_audio.time.monotonic", return_value=105.0),
+                patch("generate_audio.time.sleep") as mock_sleep,
+            ):
+                generate_audio._pace_tts_request(100.0)
+            mock_sleep.assert_called_once_with(16.0)
+
+            with (
+                patch("generate_audio.time.monotonic", return_value=125.0),
+                patch("generate_audio.time.sleep") as mock_sleep_done,
+            ):
+                generate_audio._pace_tts_request(100.0)
+            mock_sleep_done.assert_not_called()
+
+        with patch.object(generate_audio, "TTS_MIN_INTERVAL_SEC", 0.0):
+            with patch("generate_audio.time.sleep") as mock_sleep_zero:
+                generate_audio._pace_tts_request(100.0)
+            mock_sleep_zero.assert_not_called()
+
+        # Sequential 2-story run paces before Story 2
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            script_path = tmp / "script.md"
+            audio_dir = tmp / "audio"
+            script_path.write_text(
+                "## [0:05 - 0:24] Story 1: One\n*Source: Grist*\n\nHello one.\n\n---\n"
+                "## [0:25 - 0:44] Story 2: Two\n*Source: BBC*\n\nHello two.\n\n---\n",
+                encoding="utf-8",
+            )
+            fake_part = MagicMock()
+            fake_part.inline_data.data = b"RIFF" + b"\x00" * 2048
+            fake_resp = MagicMock()
+            fake_resp.candidates = [MagicMock(content=MagicMock(parts=[fake_part]))]
+            fake_client = MagicMock()
+            fake_client.models.generate_content.return_value = fake_resp
+
+            with (
+                patch.object(generate_audio, "SCRIPT_FILE", script_path),
+                patch.object(generate_audio, "AUDIO_DIR", audio_dir),
+                patch.object(generate_audio, "TTS_MIN_INTERVAL_SEC", 21.0),
+                patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"}),
+                patch("generate_audio.capture_script_feedback"),
+                patch("generate_audio.genai.Client", return_value=fake_client),
+                patch("generate_audio.time.monotonic", side_effect=[100.0, 105.0, 126.0]),
+                patch("generate_audio.time.sleep") as mock_sleep_seq,
+            ):
+                generate_audio.generate_audio()
+
+            self.assertEqual(fake_client.models.generate_content.call_count, 2)
+            mock_sleep_seq.assert_called_once_with(16.0)
+
+    def test_generate_audio_reuses_existing_valid_wav_without_sha256_sidecar(self):
+        from unittest.mock import MagicMock
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            script_path = tmp / "script.md"
+            audio_dir = tmp / "audio"
+            audio_dir.mkdir()
+            script_path.write_text(
+                "## [0:05 - 0:24] Story 1: One\n*Source: Grist*\n\nExisting narration.\n\n---\n",
+                encoding="utf-8",
+            )
+            wav_path = audio_dir / "story_01.wav"
+            wav_path.write_bytes(b"RIFF" + b"\x00" * 2048)
+
+            fake_client = MagicMock()
+            with (
+                patch.object(generate_audio, "SCRIPT_FILE", script_path),
+                patch.object(generate_audio, "AUDIO_DIR", audio_dir),
+                patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"}),
+                patch("generate_audio.capture_script_feedback"),
+                patch("generate_audio.genai.Client", return_value=fake_client),
+            ):
+                generate_audio.generate_audio()
+
+            fake_client.models.generate_content.assert_not_called()
+            manifest = json.loads((audio_dir / "audio_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(manifest), 1)
+
+            # Mismatched .sha256 triggers re-synthesis
+            (audio_dir / "story_01.sha256").write_text("stale-hash", encoding="utf-8")
+            self.assertFalse(
+                generate_audio._has_reusable_audio(
+                    wav_path, audio_dir / "story_01.sha256", generate_audio._vo_sha256("Existing narration.")
+                )
+            )
+
+    def test_tts_smart_429_retry_backoff_and_daily_quota_fail_fast(self):
+        from unittest.mock import MagicMock
+
+        # Daily RPD error fails fast without sleeping or retrying
+        daily_err = RuntimeError(
+            "429 RESOURCE_EXHAUSTED: GenerateRequestsPerDayPerProjectPerModel-FreeTier limit exceeded (RPD)"
+        )
+        self.assertTrue(generate_audio._is_daily_quota_error(daily_err))
+
+        fake_client = MagicMock()
+        fake_client.models.generate_content.side_effect = daily_err
+        with patch("generate_audio.time.sleep") as mock_sleep:
+            with self.assertRaises(RuntimeError):
+                generate_audio._synthesize_story_with_retry(fake_client, {"vo_text": "hello"})
+        self.assertEqual(fake_client.models.generate_content.call_count, 1)
+        mock_sleep.assert_not_called()
+
+        # Transient 429 parses explicit Retry in Xs and otherwise uses bounded (25, 45, 65)
+        self.assertEqual(
+            generate_audio._parse_retry_delay_sec(RuntimeError("429 Please retry in 33.5s.")),
+            33.5,
+        )
+        self.assertEqual(
+            generate_audio._compute_retry_wait_sec(RuntimeError("429 RESOURCE_EXHAUSTED"), 0),
+            25.0,
+        )
+        self.assertEqual(
+            generate_audio._compute_retry_wait_sec(RuntimeError("429 RESOURCE_EXHAUSTED"), 1),
+            45.0,
+        )
+        self.assertEqual(
+            generate_audio._compute_retry_wait_sec(RuntimeError("429 RESOURCE_EXHAUSTED"), 2),
+            65.0,
+        )
+
+        ok_resp = MagicMock()
+        transient_client = MagicMock()
+        transient_client.models.generate_content.side_effect = [
+            RuntimeError("429 RESOURCE_EXHAUSTED: retry in 12s"),
+            RuntimeError("429 RESOURCE_EXHAUSTED"),
+            ok_resp,
+        ]
+        with patch("generate_audio.time.sleep") as mock_retry_sleep:
+            res = generate_audio._synthesize_story_with_retry(transient_client, {"vo_text": "hello"})
+        self.assertIs(res, ok_resp)
+        self.assertEqual(transient_client.models.generate_content.call_count, 3)
+        self.assertEqual([c.args[0] for c in mock_retry_sleep.call_args_list], [12.0, 45.0])
+
 
 if __name__ == "__main__":
     unittest.main()

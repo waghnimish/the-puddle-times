@@ -40,9 +40,10 @@ SCRIPT_FEEDBACK_FILE = Path("script_feedback.json")
 AUDIO_DIR = Path("assets/audio")
 TTS_MODEL = "gemini-3.8-flash-tts"
 TTS_VOICE = "Nika"
-RATE_LIMIT_DELAY = 21.0  # Free-tier TTS limit is 3 RPM (1 call every >= 20s)
+TTS_MIN_INTERVAL_SEC = float(os.environ.get("TTS_MIN_INTERVAL_SEC", "21.0"))
+RATE_LIMIT_DELAY = TTS_MIN_INTERVAL_SEC  # Backward-compatible alias
 MAX_TTS_ATTEMPTS = 6
-BACKOFF_SCHEDULE_SEC = (25, 40, 60, 90, 120)
+BACKOFF_SCHEDULE_SEC = (25.0, 45.0, 65.0)
 TRANSIENT_ERROR_TOKENS = (
     "429",
     "500",
@@ -67,6 +68,82 @@ def _vo_sha256(vo_text: str) -> str:
 def _is_transient_tts_error(err: Exception) -> bool:
     msg = str(err).upper()
     return any(tok in msg for tok in TRANSIENT_ERROR_TOKENS)
+
+
+def _is_daily_quota_error(err: Exception) -> bool:
+    """Return True when the error indicates daily RPD quota exhaustion rather than transient RPM."""
+    msg = str(err).lower()
+    has_daily_scope = "perday" in msg or "per_day" in msg or "rpd" in msg
+    has_quota_signal = "limit" in msg or "quota exceeded" in msg or "exceeded your current quota" in msg
+    return has_daily_scope and has_quota_signal
+
+
+def _parse_retry_delay_sec(err: Exception) -> float | None:
+    """Extract explicit retry delay seconds from Gemini error text (e.g. retryDelay / Retry in Xs)."""
+    match = re.search(r"(?:retryDelay['\":\s]+|retry\s+in\s+)(\d+(?:\.\d+)?)\s*s?", str(err), re.IGNORECASE)
+    if not match:
+        return None
+    delay = float(match.group(1))
+    return delay if delay > 0 else None
+
+
+def _compute_retry_wait_sec(err: Exception, attempt: int) -> float:
+    """Use explicit server retry delay if present, otherwise bounded backoff (25, 45, 65s)."""
+    explicit = _parse_retry_delay_sec(err)
+    if explicit is not None:
+        return min(explicit, 120.0)
+    return BACKOFF_SCHEDULE_SEC[min(attempt, len(BACKOFF_SCHEDULE_SEC) - 1)]
+
+
+def _pace_tts_request(last_tts_ts: float | None) -> None:
+    """Wait if needed so sequential TTS calls respect TTS_MIN_INTERVAL_SEC."""
+    if last_tts_ts is None or TTS_MIN_INTERVAL_SEC <= 0:
+        return
+    remaining = TTS_MIN_INTERVAL_SEC - (time.monotonic() - last_tts_ts)
+    if remaining > 0:
+        logger.info(f"  ⏳ Pacing TTS request ({remaining:.1f}s remaining for 3 RPM guard)...")
+        time.sleep(remaining)
+
+
+def _has_reusable_audio(wav_path: Path, hash_path: Path, expected_hash: str) -> bool:
+    """Return True if a valid non-empty WAV exists and does not conflict with a newer VO hash."""
+    if not (wav_path.exists() and wav_path.stat().st_size > 1000):
+        return False
+    if hash_path.exists():
+        return hash_path.read_text(encoding="utf-8").strip() == expected_hash
+    return True
+
+
+def _synthesize_story_with_retry(client, story: dict):
+    """Call Gemini TTS for one story with daily-quota fail-fast and bounded transient retries."""
+    for attempt in range(MAX_TTS_ATTEMPTS):
+        try:
+            return client.models.generate_content(
+                model=TTS_MODEL,
+                contents=story["vo_text"],
+                config=types.GenerateContentConfig(
+                    response_modalities=["AUDIO"],
+                    automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+                    speech_config=types.SpeechConfig(
+                        voice_config=types.VoiceConfig(
+                            prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=TTS_VOICE)
+                        )
+                    ),
+                ),
+            )
+        except Exception as api_err:
+            if _is_daily_quota_error(api_err):
+                logger.error("  ✗ Daily Gemini TTS quota (RPD) exhausted; failing fast instead of retrying.")
+                raise
+            if _is_transient_tts_error(api_err) and attempt < MAX_TTS_ATTEMPTS - 1:
+                wait_s = _compute_retry_wait_sec(api_err, attempt)
+                logger.warning(
+                    f"  ⏳ Transient TTS error on attempt {attempt + 1}/{MAX_TTS_ATTEMPTS} "
+                    f"({api_err}); waiting {wait_s:.1f}s before retry..."
+                )
+                time.sleep(wait_s)
+            else:
+                raise
 
 
 def _notify_telegram_failure(message: str) -> None:
@@ -220,22 +297,17 @@ def generate_audio():
 
     client = genai.Client(api_key=api_key)
     manifest = []
-    made_api_call_prev = False
+    last_tts_ts: float | None = None
 
     logger.info(f"Synthesizing {len(stories)} daily stories with {TTS_MODEL} / {TTS_VOICE}...")
 
-    for idx, story in enumerate(stories):
+    for story in stories:
         wav_path = AUDIO_DIR / f"story_{story['index']:02d}.wav"
         hash_path = AUDIO_DIR / f"story_{story['index']:02d}.sha256"
         expected_hash = _vo_sha256(story["vo_text"])
 
-        # Reuse cached WAV if resuming /stage3 with identical voiceover text (0 TTS calls)
-        if (
-            wav_path.exists()
-            and wav_path.stat().st_size > 1000
-            and hash_path.exists()
-            and hash_path.read_text(encoding="utf-8").strip() == expected_hash
-        ):
+        # Reuse valid existing/cached WAV on re-runs (0 TTS calls)
+        if _has_reusable_audio(wav_path, hash_path, expected_hash):
             logger.info(f"Using cached audio [{story['index']}/{len(stories)}]: {wav_path.name} (0 tokens)")
             manifest.append({
                 "index": story["index"],
@@ -247,40 +319,13 @@ def generate_audio():
             })
             continue
 
-        if made_api_call_prev:
-            time.sleep(RATE_LIMIT_DELAY)
+        _pace_tts_request(last_tts_ts)
 
         logger.info(f"Synthesizing [{story['index']}/{len(stories)}]: {story['headline'][:55]}...")
 
         try:
-            resp = None
-            for attempt in range(MAX_TTS_ATTEMPTS):
-                try:
-                    resp = client.models.generate_content(
-                        model=TTS_MODEL,
-                        contents=story["vo_text"],
-                        config=types.GenerateContentConfig(
-                            response_modalities=["AUDIO"],
-                            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                            speech_config=types.SpeechConfig(
-                                voice_config=types.VoiceConfig(
-                                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=TTS_VOICE)
-                                )
-                            ),
-                        ),
-                    )
-                    break
-                except Exception as api_err:
-                    if _is_transient_tts_error(api_err) and attempt < MAX_TTS_ATTEMPTS - 1:
-                        base_wait = BACKOFF_SCHEDULE_SEC[min(attempt, len(BACKOFF_SCHEDULE_SEC) - 1)]
-                        wait_s = base_wait + random.uniform(1.0, 4.0)
-                        logger.warning(
-                            f"  ⏳ Transient TTS error on attempt {attempt + 1}/{MAX_TTS_ATTEMPTS} "
-                            f"({api_err}); waiting {wait_s:.1f}s before retry..."
-                        )
-                        time.sleep(wait_s)
-                    else:
-                        raise
+            resp = _synthesize_story_with_retry(client, story)
+            last_tts_ts = time.monotonic()
 
             audio_bytes = None
             for part in resp.candidates[0].content.parts:
@@ -296,7 +341,6 @@ def generate_audio():
             else:
                 raw_pcm_to_wav(audio_bytes, wav_path)
             hash_path.write_text(expected_hash, encoding="utf-8")
-            made_api_call_prev = True
 
             logger.info(f"  ✓ Saved: {wav_path.name}")
             manifest.append({
