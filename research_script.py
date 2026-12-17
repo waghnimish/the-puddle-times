@@ -65,6 +65,7 @@ SYSTEM_PROMPT = textwrap.dedent("""
          2. Never use institutional or author-association props (do not query antennas, laboratories, microscopes, or computer screens just because NASA, a university, or researchers conducted the study—show the physical Earth system or community being studied).
          3. Avoid ambiguous everyday object homonyms or literal metaphors that carry clinical/domestic meanings on stock sites; anchor queries in outdoor environmental, agricultural, civic, or industrial nouns (e.g., prefer "parched farmland" or "heatwave sun" over "thermometer reading", "grocery aisle" over "empty shelf").
          Never use abstract words like "evidence", "policy", "research", "crisis", "impact", or "years".
+       - `location`: Optional short geographic anchor for place-specific stories (e.g. "Amazon Peru", "Fiji", "India"), or "" for global/non-place stories. Do NOT cram place names into `broll_queries`.
     2. Select `key_stat` — whichever single climate metric or data point is MOST SIGNIFICANT today globally (it does NOT need to come from the 5 digest stories; it may come from broader today's climate headlines or verified telemetry). Do NOT pick atmospheric CO2 ppm, ocean surface temperature anomaly, Arctic sea ice extent, or sea level rise, as those already appear in the live telemetry grid below:
        - `number`: Short bold figure (e.g. "4x", "+1.52 C", "30%", "$7B")
        - `description`: 1 crisp sentence explaining why it matters (<= 18 words)
@@ -77,7 +78,8 @@ SYSTEM_PROMPT = textwrap.dedent("""
           "index": 1,
           "headline": "...",
           "vo_text": "...",
-          "broll_queries": ["two words", "two words", "two words"]
+          "broll_queries": ["two words", "two words", "two words"],
+          "location": ""
         }
       ],
       "key_stat": {
@@ -391,6 +393,41 @@ def _collect_pixabay_candidates(
         return []
 
 
+def _collect_pixabay_photo_candidates(
+    query: str,
+    api_key: str,
+    exclude_urls: set[str],
+) -> list[tuple[str, str]]:
+    """Collect raw (image_url, thumb_url) candidates from Pixabay photo search."""
+    if not api_key or not query:
+        return []
+    try:
+        r = requests.get(
+            "https://pixabay.com/api/",
+            params={
+                "key": api_key,
+                "q": query,
+                "image_type": "photo",
+                "safesearch": "true",
+                "min_width": 600,
+                "per_page": 12,
+            },
+            headers={"User-Agent": "ThePuddleTimes/1.0 (+https://github.com/waghnimish/the-puddle-times)"},
+            timeout=8,
+        )
+        if not r.ok:
+            return []
+        candidates: list[tuple[str, str]] = []
+        for hit in r.json().get("hits", []):
+            media_url = hit.get("largeImageURL") or hit.get("webformatURL")
+            thumb_url = hit.get("previewURL") or hit.get("webformatURL") or media_url
+            if media_url and media_url not in exclude_urls:
+                candidates.append((media_url, thumb_url))
+        return candidates
+    except Exception:
+        return []
+
+
 def _fetch_pixabay_broll(
     query: str,
     api_key: str,
@@ -468,12 +505,18 @@ def _pool_and_rank_beat(
     pixabay_key: str,
     clip_prompt: str,
     seen_urls: set[str],
+    location: str = "",
 ) -> list[str]:
-    """Gather Pixabay MP4s and Wikimedia photos concurrently and rank head-to-head."""
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        f_pix = pool.submit(_collect_pixabay_candidates, query, pixabay_key, seen_urls)
-        f_wiki = pool.submit(_collect_wikimedia_candidates, query, seen_urls)
-        combined = f_pix.result() + f_wiki.result()
+    """Gather Pixabay MP4s, Pixabay Photos, and Wikimedia photos concurrently and rank head-to-head."""
+    wiki_query = f"{location} {query}".strip() if location else query
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_pix_vid = pool.submit(_collect_pixabay_candidates, query, pixabay_key, seen_urls)
+        f_pix_img = pool.submit(_collect_pixabay_photo_candidates, query, pixabay_key, seen_urls)
+        f_wiki = pool.submit(_collect_wikimedia_candidates, wiki_query, seen_urls)
+        wiki_cands = f_wiki.result()
+        if not wiki_cands and location:
+            wiki_cands = _collect_wikimedia_candidates(query, seen_urls)
+        combined = f_pix_vid.result() + f_pix_img.result() + wiki_cands
     return _rank_candidates_with_clip(combined, clip_prompt, seen_urls, max_items=1)
 
 
@@ -481,14 +524,17 @@ def enrich_story_images(stories: list[dict]) -> list[list[str]]:
     """
     Build up to 3 beat-aligned visuals per story:
       1. Clean article/alternate-source editorial photos (<figure>/<article>/og:image only).
-      2. For remaining slots, pool Pixabay MP4s + Wikimedia Commons photos head-to-head
-         and rank pixels against the story journalism (never echoing b_query).
+      2. For remaining slots, pool Pixabay MP4s + Pixabay Photos + Wikimedia Commons photos
+         head-to-head and rank pixels against the story journalism (never echoing b_query).
+      3. Enforce episode-wide deduplication via shared `episode_seen_urls`.
     """
     pixabay_key = os.getenv("PIXABAY_API_KEY", "").strip()
+    episode_seen_urls: set[str] = set()
     all_images: list[list[str]] = []
 
     for story in stories:
         headline = (story.get("headline") or story.get("title") or "").strip()
+        location = (story.get("location") or "").strip()
         vo_sents = _split_vo_sentences(story.get("vo_text") or "")
         beat_queries = _normalize_beat_queries(story)
         story["broll_queries"] = beat_queries
@@ -516,10 +562,10 @@ def enrich_story_images(stories: list[dict]) -> list[list[str]]:
         imgs = _rank_candidates_with_clip(
             [(u, u) for u in raw_article_imgs],
             positive_prompt=f"News photograph of {headline}",
-            exclude_urls=set(),
+            exclude_urls=episode_seen_urls,
             max_items=min(3, len(raw_article_imgs)),
         )
-        seen_urls = set(imgs)
+        episode_seen_urls.update(imgs)
         fallback_q = _fallback_beat_queries(headline)[0]
 
         # Fill remaining slots beat-by-beat so each ~6s cut advances with the narration
@@ -528,14 +574,14 @@ def enrich_story_images(stories: list[dict]) -> list[list[str]]:
             b_sent = vo_sents[min(beat_idx, len(vo_sents) - 1)] if vo_sents else headline
             clip_prompt = f"Documentary news photojournalism: {headline}. {b_sent}"
 
-            picked = _pool_and_rank_beat(b_query, pixabay_key, clip_prompt, seen_urls)
+            picked = _pool_and_rank_beat(b_query, pixabay_key, clip_prompt, episode_seen_urls, location=location)
             if not picked and fallback_q != b_query:
-                picked = _pool_and_rank_beat(fallback_q, pixabay_key, clip_prompt, seen_urls)
+                picked = _pool_and_rank_beat(fallback_q, pixabay_key, clip_prompt, episode_seen_urls, location=location)
 
             for u in picked:
-                if u not in seen_urls:
+                if u not in episode_seen_urls:
                     imgs.append(u)
-                    seen_urls.add(u)
+                    episode_seen_urls.add(u)
 
         all_images.append(imgs[:3])
 
@@ -671,6 +717,7 @@ def write_script():
                 orig["broll_queries"] = ai_stories[idx]["broll_queries"]
             elif ai_stories[idx].get("broll_query"):
                 orig["broll_query"] = ai_stories[idx]["broll_query"]
+            orig["location"] = str(ai_stories[idx].get("location") or "").strip()
 
     logger.info("🖼️  Collecting & CLIP-ranking 3-beat visual sets for story slideshows...")
     story_images = enrich_story_images(stories)
@@ -725,7 +772,7 @@ def write_script():
             "",
         ])
 
-        enriched_stories.append({
+        story_entry = {
             "index": idx + 1,
             "headline": headline,
             "source_name": src_name,
@@ -733,7 +780,10 @@ def write_script():
             "broll_queries": broll_qs,
             "image_urls": story_images[idx],
             "url": orig.get("url", ""),
-        })
+        }
+        if orig.get("location"):
+            story_entry["location"] = orig["location"]
+        enriched_stories.append(story_entry)
 
     md_lines.extend([
         "---",

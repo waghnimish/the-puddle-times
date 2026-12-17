@@ -567,7 +567,7 @@ class TestPipelineHardening(unittest.TestCase):
         }
         seen_prompts = []
 
-        def fake_pool(query, pix_key, clip_prompt, seen_urls):
+        def fake_pool(query, pix_key, clip_prompt, seen_urls, location=""):
             seen_prompts.append((query, clip_prompt))
             if query == "thermometer reading":
                 return []  # Triggers headline fallback!
@@ -630,6 +630,92 @@ class TestPipelineHardening(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 research_script.refresh_story_broll(9, ["ice shelf"], script_path=sp, meta_path=mp)
+
+    def test_download_valid_media_uses_wikimedia_compliant_user_agent(self):
+        import io
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import MagicMock
+        from PIL import Image
+        import build_video
+
+        buf = io.BytesIO()
+        Image.new("RGB", (400, 300)).save(buf, format="JPEG")
+        fake_resp = MagicMock()
+        fake_resp.headers = {"content-type": "image/jpeg"}
+        fake_resp.content = buf.getvalue()
+        fake_resp.raise_for_status.return_value = None
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("build_video.requests.get", return_value=fake_resp) as mock_get:
+                saved = build_video.download_valid_media("https://upload.wikimedia.org/pic.jpg", Path(tmpdir) / "w")
+            self.assertIsNotNone(saved)
+            ua = mock_get.call_args.kwargs["headers"]["User-Agent"]
+            self.assertEqual(ua, "ThePuddleTimes/1.0 (+https://github.com/waghnimish/the-puddle-times)")
+
+    def test_pixabay_photos_three_way_pool_location_and_episode_dedup(self):
+        from unittest.mock import MagicMock
+        import research_script
+
+        # Missing key / empty query / non-OK checks for _collect_pixabay_photo_candidates
+        self.assertEqual(research_script._collect_pixabay_photo_candidates("forest", "", set()), [])
+        self.assertEqual(research_script._collect_pixabay_photo_candidates("", "key", set()), [])
+
+        photo_resp = MagicMock(ok=True)
+        photo_resp.json.return_value = {
+            "hits": [
+                {"largeImageURL": "https://pix.example/photo1.jpg", "previewURL": "https://pix.example/p1_s.jpg"},
+                {"webformatURL": "https://pix.example/photo2.jpg"},
+            ]
+        }
+        with patch("research_script.requests.get", return_value=photo_resp):
+            cands = research_script._collect_pixabay_photo_candidates(
+                "wildfire smoke", "key", {"https://pix.example/photo2.jpg"}
+            )
+        self.assertEqual(cands, [("https://pix.example/photo1.jpg", "https://pix.example/p1_s.jpg")])
+
+        # 3-way pooling + location-anchored Wikimedia (with fallback to b_query when empty)
+        wiki_calls = []
+
+        def fake_wiki(q, excl):
+            wiki_calls.append(q)
+            if q == "Amazon Peru wildfire smoke":
+                return []  # triggers fallback to clean b_query
+            return [("https://wiki.example/amazon.jpg", "https://wiki.example/amazon.jpg")]
+
+        with (
+            patch("research_script._collect_pixabay_candidates", return_value=[("https://pix.example/v.mp4", "t1")]) as mock_pv,
+            patch("research_script._collect_pixabay_photo_candidates", return_value=[("https://pix.example/p.jpg", "t2")]) as mock_pi,
+            patch("research_script._collect_wikimedia_candidates", side_effect=fake_wiki),
+            patch("research_script._rank_candidates_with_clip", side_effect=lambda c, *a, **kw: [c[-1][0]]) as mock_rank,
+        ):
+            picked = research_script._pool_and_rank_beat(
+                "wildfire smoke", "key", "Documentary news photojournalism: Fires", set(), location="Amazon Peru"
+            )
+        self.assertEqual(picked, ["https://wiki.example/amazon.jpg"])
+        mock_pv.assert_called_once_with("wildfire smoke", "key", set())
+        mock_pi.assert_called_once_with("wildfire smoke", "key", set())
+        self.assertEqual(wiki_calls, ["Amazon Peru wildfire smoke", "wildfire smoke"])
+        pooled = mock_rank.call_args.args[0]
+        self.assertEqual(len(pooled), 3)
+
+        # Episode-wide deduplication prevents Story 2 from reusing Story 1's visual
+        s1 = {"headline": "Story 1", "vo_text": "A. B. C.", "broll_queries": ["q1 a", "q1 b", "q1 c"], "image_urls": []}
+        s2 = {"headline": "Story 2", "vo_text": "D. E. F.", "broll_queries": ["q2 a", "q2 b", "q2 c"], "image_urls": []}
+
+        def fake_pool_dedup(q, pk, cp, seen, location=""):
+            for u in ["https://shared.example/1.jpg", "https://unique.example/2.jpg", "https://unique.example/3.jpg",
+                      "https://unique.example/4.jpg", "https://unique.example/5.jpg", "https://unique.example/6.jpg"]:
+                if u not in seen:
+                    return [u]
+            return []
+
+        with (
+            patch.dict("os.environ", {"PIXABAY_API_KEY": "k"}),
+            patch("research_script._pool_and_rank_beat", side_effect=fake_pool_dedup),
+        ):
+            res = research_script.enrich_story_images([s1, s2])
+        self.assertEqual(len(set(res[0] + res[1])), 6)
 
 
 if __name__ == "__main__":

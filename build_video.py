@@ -86,7 +86,11 @@ def download_valid_media(url: str, dest_base: Path) -> Path | None:
     import time
     for attempt in range(3):
         try:
-            resp = requests.get(url, timeout=25, headers={"User-Agent": "Mozilla/5.0"})
+            resp = requests.get(
+                url,
+                timeout=25,
+                headers={"User-Agent": "ThePuddleTimes/1.0 (+https://github.com/waghnimish/the-puddle-times)"},
+            )
             resp.raise_for_status()
             ctype = resp.headers.get("content-type", "").lower()
             if _is_video_url(url) or "video/" in ctype:
