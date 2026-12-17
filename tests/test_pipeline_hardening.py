@@ -723,7 +723,12 @@ class TestPipelineHardening(unittest.TestCase):
 
         ok_resp = MagicMock(text='{"stories": [], "key_stat": {"number": "1x"}}')
         fake_client = MagicMock()
-        fake_client.models.generate_content.side_effect = [RuntimeError("429"), ok_resp]
+        fake_client.models.generate_content.side_effect = [
+            RuntimeError("503 UNAVAILABLE"),
+            RuntimeError("429 RESOURCE_EXHAUSTED"),
+            MagicMock(text="{bad json"),
+            ok_resp,
+        ]
 
         with (
             patch.dict("os.environ", {"ENABLE_SEARCH_GROUNDING": "false"}),
@@ -732,10 +737,14 @@ class TestPipelineHardening(unittest.TestCase):
             data, urls = research_script._synthesize_script_json(fake_client, "prompt")
         self.assertEqual(data["key_stat"]["number"], "1x")
         self.assertEqual(urls, [])
-        self.assertEqual(fake_client.models.generate_content.call_count, 2)
+        self.assertEqual(fake_client.models.generate_content.call_count, 4)
         self.assertEqual(
-            fake_client.models.generate_content.call_args_list[1].kwargs["model"],
+            fake_client.models.generate_content.call_args_list[2].kwargs["model"],
             "gemini-3.5-flash-lite",
+        )
+        self.assertEqual(
+            fake_client.models.generate_content.call_args_list[0].kwargs["config"].response_mime_type,
+            "application/json",
         )
 
     def test_tts_pacing_waits_min_interval_between_sequential_calls(self):

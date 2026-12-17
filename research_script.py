@@ -669,19 +669,21 @@ def _synthesize_script_json(client: genai.Client, prompt: str) -> tuple[dict, li
             time.sleep(5)
 
     last_err: Exception | None = None
-    for idx, model_name in enumerate((GEMINI_MODEL, "gemini-3.5-flash-lite")):
-        if idx > 0:
-            time.sleep(2)
-        try:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=[SYSTEM_PROMPT, prompt],
-                config=types.GenerateContentConfig(temperature=0.25),
-            )
-            return _extract_json_payload(response.text), []
-        except Exception as exc:
-            last_err = exc
-            logger.warning(f"Synthesis failed on {model_name}: {exc}")
+    cfg = types.GenerateContentConfig(temperature=0.25, response_mime_type="application/json")
+    for model_name in (GEMINI_MODEL, "gemini-3.5-flash-lite"):
+        for attempt in range(2):
+            if attempt > 0 or model_name != GEMINI_MODEL:
+                time.sleep(2)
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=[SYSTEM_PROMPT, prompt],
+                    config=cfg,
+                )
+                return _extract_json_payload(response.text), []
+            except Exception as exc:
+                last_err = exc
+                logger.warning(f"Synthesis failed on {model_name} (attempt {attempt + 1}/2): {exc}")
     raise RuntimeError(f"All Gemini synthesis attempts failed: {last_err}")
 
 
