@@ -76,10 +76,31 @@ def _l2_normalize(arr: np.ndarray) -> np.ndarray:
     return (arr / norms).astype(np.float32)
 
 
+def _unwrap_feature_tensor(out):
+    """Extract a 2D feature tensor from a raw tensor or transformers v5 ModelOutput."""
+    if hasattr(out, "detach"):
+        return out
+    for attr in ("image_embeds", "text_embeds", "pooler_output"):
+        val = getattr(out, attr, None)
+        if val is not None:
+            return val
+    last_hidden = getattr(out, "last_hidden_state", None)
+    if last_hidden is not None:
+        if getattr(last_hidden, "ndim", None) == 3 or (
+            hasattr(last_hidden, "shape") and len(last_hidden.shape) == 3
+        ):
+            return last_hidden[:, 0]
+        return last_hidden
+    if isinstance(out, (tuple, list)) and out:
+        return out[0]
+    return out
+
+
 def _to_numpy(tensor) -> np.ndarray:
-    if hasattr(tensor, "detach"):
-        return tensor.detach().cpu().numpy()
-    return np.asarray(tensor, dtype=np.float32)
+    unwrapped = _unwrap_feature_tensor(tensor)
+    if hasattr(unwrapped, "detach"):
+        return unwrapped.detach().cpu().numpy().astype(np.float32)
+    return np.asarray(unwrapped, dtype=np.float32)
 
 
 def encode_images_with_siglip(images: list[Image.Image]) -> np.ndarray:

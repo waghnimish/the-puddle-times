@@ -367,7 +367,7 @@ class TestStage4Formatting(unittest.TestCase):
                 patch("publish.cleanup_daily") as mock_clean1,
                 patch("publish.retire_reviewed_urls") as mock_retire1,
                 patch("publish.notify_publish_links") as mock_notify1,
-                patch("sys.argv", ["publish.py", "--target", "all"]),
+                patch("sys.argv", ["publish.py", "--target", "all", "--privacy", "public"]),
             ):
                 with self.assertRaises(SystemExit) as cm:
                     publish.main()
@@ -395,7 +395,7 @@ class TestStage4Formatting(unittest.TestCase):
                 patch("publish.cleanup_daily", side_effect=RuntimeError("non-fatal r2 cleanup")),
                 patch("publish.retire_reviewed_urls") as mock_retire2,
                 patch("publish.notify_publish_links") as mock_notify2,
-                patch("sys.argv", ["publish.py", "--target", "all"]),
+                patch("sys.argv", ["publish.py", "--target", "all", "--privacy", "public"]),
             ):
                 publish.main()
                 mock_yt2.assert_not_called()

@@ -431,7 +431,12 @@ def run_gate3_telegram(token: str, chat_id: str, timeout_minutes: int) -> None:
         token,
         chat_id,
         VIDEO_FILE,
-        "🎬 GATE 3 — Final Video Preview\nReply: `publish` (public YT + IG + FB), `unlisted`, `private`, or `q` to cancel.",
+        "🎬 GATE 3 — Final Video Preview\n"
+        "Reply:\n"
+        "• `publish` — Public on YouTube, Instagram & Facebook\n"
+        "• `unlisted` — Unlisted on YouTube only (skips Instagram & Facebook)\n"
+        "• `private` — Private on YouTube only (skips Instagram & Facebook; keeps URLs unseen)\n"
+        "• `q` — cancel run",
     )
 
     while True:
@@ -439,8 +444,13 @@ def run_gate3_telegram(token: str, chat_id: str, timeout_minutes: int) -> None:
         low = raw.lower()
         if low in ("publish", "public"):
             privacy = "public"
-        elif low in ("unlisted", "private"):
-            privacy = low
+            dest_msg = "Public on YouTube, Instagram & Facebook"
+        elif low == "unlisted":
+            privacy = "unlisted"
+            dest_msg = "Unlisted on YouTube only (skipping Instagram & Facebook)"
+        elif low == "private":
+            privacy = "private"
+            dest_msg = "Private on YouTube only (skipping Instagram & Facebook; keeping URLs unseen)"
         elif low in ("q", "cancel", "/cancel"):
             send_text(token, chat_id, "🛑 Publish cancelled at Gate 3. Send /run anytime to restart.")
             sys.exit(1)
@@ -450,7 +460,7 @@ def run_gate3_telegram(token: str, chat_id: str, timeout_minutes: int) -> None:
 
         PUBLISH_MODE_FILE.parent.mkdir(parents=True, exist_ok=True)
         PUBLISH_MODE_FILE.write_text(privacy, encoding="utf-8")
-        send_text(token, chat_id, f"🚀 Gate 3 approved ({privacy}). Publishing to YouTube, Instagram & Facebook...")
+        send_text(token, chat_id, f"🚀 Gate 3 approved ({privacy}). Publishing: {dest_msg}...")
         return
 
 

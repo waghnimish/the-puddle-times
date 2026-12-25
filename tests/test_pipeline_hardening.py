@@ -281,7 +281,7 @@ class TestPipelineHardening(unittest.TestCase):
                 patch("publish.upload_file_to_r2") as mock_r2,
                 patch("publish.cleanup_daily"),
                 patch("publish.retire_reviewed_urls") as mock_retire,
-                patch("sys.argv", ["publish.py", "--target", "all"]),
+                patch("sys.argv", ["publish.py", "--target", "all", "--privacy", "public"]),
             ):
                 publish.main()
                 mock_yt.assert_not_called()
@@ -586,12 +586,12 @@ class TestPipelineHardening(unittest.TestCase):
         import research_script
 
         dummy_img = Image.new("RGB", (800, 600))
-        # Near-tie with no location advantage: MP4 (0.20 + 0.012 = 0.212) beats JPG (0.205)
+        # Near-tie with no location advantage: MP4 (0.20 * 1.012 = 0.2024) beats JPG (0.201)
         with (
             patch("research_script._download_thumb", return_value=dummy_img),
             patch(
                 "research_script.score_images_with_siglip",
-                return_value=([0.205, 0.20], np.eye(2, dtype=np.float32)),
+                return_value=([0.201, 0.20], np.eye(2, dtype=np.float32)),
             ),
         ):
             tie_win = research_script._rank_candidates_with_clip(

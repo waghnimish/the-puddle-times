@@ -777,6 +777,19 @@ def main() -> None:
     want_ig = args.target in ("instagram", "all")
     want_fb = args.target in ("facebook", "all")
 
+    if args.privacy != "public":
+        if args.target in ("instagram", "facebook"):
+            logger.error(
+                f"Meta Reels ({args.target}) only supports --privacy public (got --privacy {args.privacy}); exiting."
+            )
+            return
+        if want_ig or want_fb:
+            logger.info(
+                f"Skipping Instagram and Facebook for --privacy {args.privacy} (Meta Reels only supports public posts)."
+            )
+            want_ig = False
+            want_fb = False
+
     shared_r2_url = _prepare_shared_r2_url(want_ig, want_fb, done)
     steps = _build_platform_steps(want_yt, want_ig, want_fb, meta_info, args.privacy, shared_r2_url)
     failed_platforms = _execute_platform_steps(steps, receipt)
@@ -788,7 +801,10 @@ def main() -> None:
         notify_publish_links(done, failed_platforms=failed_platforms)
         sys.exit(1)
 
-    retire_reviewed_urls()
+    if args.privacy != "private":
+        retire_reviewed_urls()
+    else:
+        logger.info("Keeping candidate URLs unseen in seen_urls.json for --privacy private test run.")
     notify_publish_links(done)
 
 

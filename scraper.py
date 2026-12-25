@@ -233,6 +233,35 @@ def _extract_time_tag_date(html: str) -> Optional[datetime]:
     return None
 
 
+def extract_url_path_date(url: str) -> Optional[datetime]:
+    """
+    Extract an explicit date slug from a URL path:
+      - /YYYY/MM/DD/ or /YYYY-MM-DD/ -> exact UTC date at 00:00:00
+      - /YYYY/MM/ -> last valid day of that month at 23:59:59 UTC
+    """
+    import calendar
+    if not url:
+        return None
+    path = urlparse(url.strip()).path
+    m_full = re.search(r"/(?P<y>(?:19|20)\d{2})[/-](?P<m>0[1-9]|1[0-2])[/-](?P<d>0[1-9]|[12]\d|3[01])(?:/|$|[._-])", path)
+    if m_full:
+        try:
+            return datetime(
+                int(m_full.group("y")),
+                int(m_full.group("m")),
+                int(m_full.group("d")),
+                tzinfo=timezone.utc,
+            )
+        except ValueError:
+            return None
+    m_ym = re.search(r"/(?P<y>(?:19|20)\d{2})/(?P<m>0[1-9]|1[0-2])(?:/|$)", path)
+    if m_ym:
+        y, mo = int(m_ym.group("y")), int(m_ym.group("m"))
+        last_day = calendar.monthrange(y, mo)[1]
+        return datetime(y, mo, last_day, 23, 59, 59, tzinfo=timezone.utc)
+    return None
+
+
 def extract_published_datetime(
     html: str,
     rss_fallback: Optional[datetime] = None,
@@ -240,7 +269,7 @@ def extract_published_datetime(
     """
     Extract verified UTC publication timestamp in priority order:
       article:published_time -> JSON-LD datePublished/dateCreated -> <time datetime>
-      -> og:updated_time -> trafilatura metadata -> RSS fallback.
+      -> trafilatura metadata -> RSS published fallback.
     """
     pub_meta = (
         _extract_meta_content(html, "property", "article:published_time")
@@ -254,14 +283,6 @@ def extract_published_datetime(
         dt = extractor(html)
         if dt is not None:
             return dt
-
-    upd_meta = (
-        _extract_meta_content(html, "property", "og:updated_time")
-        or _extract_meta_content(html, "name", "og:updated_time")
-    )
-    dt = _parse_datetime_utc(upd_meta)
-    if dt is not None:
-        return dt
 
     try:
         meta = trafilatura.extract_metadata(html)
@@ -485,17 +506,13 @@ def fetch_article_data(url: str) -> tuple[str, Optional[str], list[str], Optiona
 
 
 def _parse_entry_dt(entry) -> Optional[datetime]:
-    """Parse an RSS entry's publication/update timestamp to UTC, or None if absent."""
-    for attr in ("published_parsed", "updated_parsed"):
-        val = getattr(entry, attr, None)
-        if val:
-            return datetime(*val[:6], tzinfo=timezone.utc)
-    for attr in ("published", "updated"):
-        val = getattr(entry, attr, None)
-        if isinstance(val, str):
-            dt = _parse_datetime_utc(val)
-            if dt is not None:
-                return dt
+    """Parse an RSS entry's publication timestamp (published_parsed/published only) to UTC."""
+    val = getattr(entry, "published_parsed", None)
+    if val:
+        return datetime(*val[:6], tzinfo=timezone.utc)
+    raw = getattr(entry, "published", None)
+    if isinstance(raw, str):
+        return _parse_datetime_utc(raw)
     return None
 
 
@@ -606,7 +623,7 @@ def _scrape_feed_entries(
             feed_meta["url"],
             timeout=FEED_TIMEOUT,
             headers={
-                "User-Agent": "ThePuddleTimes/1.0 (+https://github.com/waghnimish/the-puddle-times)",
+                "User-Agent": "Mozilla/5.0 (compatible; ThePuddleTimes/1.0; +https://github.com/waghnimish/the-puddle-times)",
                 "Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
             },
         )
@@ -673,6 +690,17 @@ def _hydrate_stub(
     canon = canonicalize_url(canonical_url)
     if canon in seen_urls:
         return None
+
+    # Reject archival URL slugs even if an HTML <time> tag reports a fresh timestamp.
+    # Only enforce the max-age bound (not future-skew) so current-month /YYYY/MM/
+    # end-of-month sentinels are never falsely rejected.
+    path_dt = extract_url_path_date(canonical_url)
+    if path_dt is not None:
+        ref = _normalize_utc(now_utc or datetime.now(timezone.utc))
+        limit = MAX_ARTICLE_AGE_HOURS if max_age_hours is None else max_age_hours
+        if (ref - _normalize_utc(path_dt)).total_seconds() / 3600.0 > limit:
+            logger.debug(f"URL path date freshness gate rejected {canon} (path_dt={path_dt})")
+            return None
 
     # Prefer structured page timestamp over RSS pubDate so stale wrapped articles are caught
     rss_dt = _parse_datetime_utc(stub.get("published_at"))

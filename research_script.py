@@ -638,26 +638,21 @@ def _score_and_rank_candidates(
         return []
 
     meta_sims = _compute_metadata_text_sims([c for c, _ in valid_pairs], story_text)
-    try:
-        img_scores, img_embs = score_images_with_siglip(
-            [im for _, im in valid_pairs],
-            positive_prompt=positive_prompt,
-        )
-    except Exception as exc:
-        logger.warning(f"SigLIP 2 visual ranking fallback to metadata/default order: {exc}")
-        return [(c, None) for c, _ in valid_pairs[:max_items]]
+    img_scores, img_embs = score_images_with_siglip(
+        [im for _, im in valid_pairs],
+        positive_prompt=positive_prompt,
+    )
 
     passing: list[tuple[MediaCandidate, float, np.ndarray | None]] = []
     for i, ((cand, _), img_sc, meta_sc) in enumerate(zip(valid_pairs, img_scores, meta_sims)):
         if img_sc < min_score:
             continue
         loc_sc = _location_specificity_score(cand, location)
+        vid_boost = min(video_bonus, max(0.0, VIS_W_LOC - 0.01)) if cand.media_type == "video" else 0.0
         if story_text or location:
-            total = VIS_W_IMG * img_sc + VIS_W_META * meta_sc + VIS_W_LOC * loc_sc
+            total = img_sc * (1.0 + VIS_W_META * meta_sc + VIS_W_LOC * loc_sc + vid_boost)
         else:
-            total = img_sc
-        if cand.media_type == "video":
-            total += min(video_bonus, max(0.0, VIS_W_LOC - 0.01))
+            total = img_sc * (1.0 + vid_boost)
         emb = img_embs[i] if len(img_embs) > i else None
         passing.append((cand, total, emb))
 
