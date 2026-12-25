@@ -327,6 +327,8 @@ def compose_start_banner_frame(
     puddle_art: Image.Image,
     date_label: str,
     phase: float = 0.0,
+    show_subtitle: bool = True,
+    total_stories: int = 5,
 ) -> Image.Image:
     """Render one frame of Start Banner 2A with animated puddle ripples."""
     fonts = get_fonts()
@@ -337,7 +339,7 @@ def compose_start_banner_frame(
         canvas, draw, fonts,
         header_left=date_label.upper(),
         badge_left="DAILY EDITION",
-        badge_right="5 STORIES · 120 SEC",
+        badge_right=f"{total_stories} STORIES · 120 SEC",
     )
 
     art_resized = fit_puddle_art(puddle_art)
@@ -353,7 +355,8 @@ def compose_start_banner_frame(
     draw.line([(MARGIN_X, my), (MARGIN_X + 140, my)], fill=PALETTE["accent"], width=7)
     draw.line([(MARGIN_X + 150, my), (MARGIN_X + 240, my)], fill=PALETTE["highlight"], width=7)
 
-    draw_subtitle_card(draw, fonts, "Here is today's edition of The Puddle Times.", my + 30)
+    if show_subtitle:
+        draw_subtitle_card(draw, fonts, "Here is today's edition of The Puddle Times.", my + 30)
     return canvas
 
 

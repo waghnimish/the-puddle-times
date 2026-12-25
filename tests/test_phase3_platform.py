@@ -53,7 +53,7 @@ class TestPhase3PlatformPolishes(unittest.TestCase):
             {"headline": "Story Two"},
             {"headline": "Story Three"},
         ]
-        # Default 1.8s intro + [18.0, 20.0, 17.0] stories + 0.4s boundary pause + 0.56s switchover
+        # Default 1.8s intro + measured [18.0, 20.0, 17.0] stories (already include pause) + 0.56s switchover
         chapters = publish.build_chapter_lines(
             stories,
             intro_duration_sec=1.8,
@@ -63,10 +63,10 @@ class TestPhase3PlatformPolishes(unittest.TestCase):
         )
         self.assertEqual(chapters[0], "0:00 Intro")
         self.assertEqual(chapters[1], "0:02 Story One")
-        # 1.8 + 18.0 + 0.4 + 0.56 = 20.76 -> 0:21
-        self.assertEqual(chapters[2], "0:21 Story Two")
-        # 20.76 + 20.0 + 0.4 + 0.56 = 41.72 -> 0:42
-        self.assertEqual(chapters[3], "0:42 Story Three")
+        # 1.8 + 18.0 + 0.56 = 20.36 -> 0:20 (no double-counted 400ms pause)
+        self.assertEqual(chapters[2], "0:20 Story Two")
+        # 20.36 + 20.0 + 0.56 = 40.92 -> 0:41
+        self.assertEqual(chapters[3], "0:41 Story Three")
 
         # Env override propagation into _load_render_timing when render_meta.json is absent
         with tempfile.TemporaryDirectory() as tmpdir:

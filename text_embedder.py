@@ -106,6 +106,7 @@ def encode_text_with_siglip(texts: list[str]) -> np.ndarray:
     inputs = processor(
         text=texts,
         padding="max_length",
+        max_length=64,
         truncation=True,
         return_tensors="pt",
     )

@@ -120,7 +120,7 @@ def append_feedback(
 
     store["feedback"].append({
         "title": article["title"],
-        "url": article.get("url", ""),
+        "url": article.get("canonical_url") or article.get("url", ""),
         "source": article.get("source_name", ""),
         "pillar": article.get("pillar", ""),
         "scale_mode": article.get("scale_mode", ""),

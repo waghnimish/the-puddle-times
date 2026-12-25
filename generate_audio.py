@@ -12,6 +12,7 @@ Usage:
 """
 
 import hashlib
+import io
 import json
 import logging
 import os
@@ -63,7 +64,9 @@ TRANSIENT_ERROR_TOKENS = (
 
 def _vo_sha256(vo_text: str) -> str:
     norm = re.sub(r"\s+", " ", vo_text.strip())
-    return hashlib.sha256(f"{TTS_MODEL}:{TTS_VOICE}:{norm}".encode("utf-8")).hexdigest()
+    return hashlib.sha256(
+        f"{TTS_MODEL}:{TTS_VOICE}:{STORY_BOUNDARY_PAUSE_MS}:{norm}".encode("utf-8")
+    ).hexdigest()
 
 
 def _is_transient_tts_error(err: Exception) -> bool:
@@ -291,6 +294,28 @@ def append_boundary_pause_bytes(
     return pcm_data + silence
 
 
+def append_boundary_pause_riff(audio_bytes: bytes, pause_ms: int | None = None) -> bytes:
+    """Append matching silent frames to a RIFF WAV byte payload using wave metadata."""
+    ms = STORY_BOUNDARY_PAUSE_MS if pause_ms is None else max(0, int(pause_ms))
+    if ms <= 0:
+        return audio_bytes
+    with wave.open(io.BytesIO(audio_bytes), "rb") as reader:
+        params = reader.getparams()
+        frames = reader.readframes(params.nframes)
+    padded = append_boundary_pause_bytes(
+        frames,
+        sample_rate=params.framerate,
+        pause_ms=ms,
+        sample_width=params.sampwidth,
+        channels=params.nchannels,
+    )
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as writer:
+        writer.setparams(params)
+        writer.writeframes(padded)
+    return buf.getvalue()
+
+
 def raw_pcm_to_wav(
     pcm_data: bytes,
     wav_path: Path,
@@ -362,7 +387,7 @@ def generate_audio():
                 raise ValueError("No audio returned from Gemini TTS.")
 
             if audio_bytes[:4] == b"RIFF":
-                wav_path.write_bytes(audio_bytes)
+                wav_path.write_bytes(append_boundary_pause_riff(audio_bytes))
             else:
                 raw_pcm_to_wav(audio_bytes, wav_path)
             hash_path.write_text(expected_hash, encoding="utf-8")

@@ -371,11 +371,17 @@ def run_gate2_telegram(token: str, chat_id: str, timeout_minutes: int) -> None:
                     "Your current draft is untouched — reply `regen` to retry, `edit N: ...`, `broll N: ...`, `ok`, or `q`.",
                 )
                 continue
+            meta = None
+            meta_path = SCRIPT_FILE.with_name("script_meta.json")
+            if meta_path.exists():
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                except Exception:
+                    meta = None
             send_text(
                 token,
                 chat_id,
-                f"📝 Regenerated Script:\n\n{SCRIPT_FILE.read_text(encoding='utf-8')}\n\n"
-                "Reply `ok`, `edit N: ...`, `broll N: q1, q2, q3`, `regen`, or `q`.",
+                format_gate2_preview(SCRIPT_FILE.read_text(encoding="utf-8"), meta=meta),
             )
             continue
 
@@ -384,11 +390,16 @@ def run_gate2_telegram(token: str, chat_id: str, timeout_minutes: int) -> None:
             s_num = int(m_broll.group(1))
             raw_qs = [q.strip() for q in re.split(r"[,·;]+", m_broll.group(2)) if q.strip()]
             try:
-                norm_qs, urls = refresh_story_broll(s_num, raw_qs)
+                res = refresh_story_broll(s_num, raw_qs)
+                if len(res) == 3:
+                    norm_qs, urls, distinct_count = res
+                else:
+                    norm_qs, urls = res
+                    distinct_count = len(set(urls))
                 send_text(
                     token,
                     chat_id,
-                    f"🖼️ Updated Story {s_num} B-Roll ({len(urls)} visuals): {' · '.join(norm_qs)}. "
+                    f"🖼️ Updated Story {s_num} B-Roll ({distinct_count} distinct visual(s)): {' · '.join(norm_qs)}. "
                     "Reply `ok` to continue, or `edit`/`broll` again.",
                 )
             except Exception as exc:

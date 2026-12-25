@@ -261,22 +261,26 @@ def build_chapter_lines(
     boundary_pause_ms: int | None = None,
     default_story_sec: float = 18.0,
 ) -> list[str]:
-    """Compute clickable M:SS YouTube chapter lines starting at 0:00 (Intro)."""
+    """
+    Compute clickable M:SS YouTube chapter lines.
+    - Omits `0:00 Intro` when intro_sec <= 0.0 (e.g. --cold-open) to avoid duplicate 0:00 entries.
+    - Measured story_durations_sec from render_meta.json already include STORY_BOUNDARY_PAUSE_MS,
+      so pause_sec is only added when estimating from default_story_sec.
+    """
     intro_sec = INTRO_DURATION_SEC if intro_duration_sec is None else max(0.0, float(intro_duration_sec))
     pause_sec = (STORY_BOUNDARY_PAUSE_MS if boundary_pause_ms is None else max(0, int(boundary_pause_ms))) / 1000.0
-    lines = ["0:00 Intro"]
+    lines = ["0:00 Intro"] if intro_sec > 0.0 else []
     cursor = intro_sec
     for idx, story in enumerate(stories):
         if idx > 0:
             cursor += max(0.0, float(switchover_duration_sec))
         hl = str(story.get("headline") or f"Story {idx + 1}").strip()
         lines.append(f"{_format_mm_ss(cursor)} {hl}")
-        dur = (
-            float(story_durations_sec[idx])
-            if story_durations_sec and idx < len(story_durations_sec)
-            else default_story_sec
-        )
-        cursor += max(0.0, dur) + pause_sec
+        has_measured = bool(story_durations_sec and idx < len(story_durations_sec))
+        if has_measured:
+            cursor += max(0.0, float(story_durations_sec[idx]))
+        else:
+            cursor += max(0.0, default_story_sec) + pause_sec
     return lines
 
 

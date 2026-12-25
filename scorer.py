@@ -696,7 +696,7 @@ def _is_eligible_for_slate(
     min_eco: float,
     outlet_cap: int,
 ) -> bool:
-    url = art.get("url", "")
+    url = art.get("canonical_url") or art.get("url", "")
     src = art.get("source_name", "Unknown")
     bd = art.get("score_breakdown") or {}
     if bd.get("core_merit", 0) < min_core_merit:
@@ -803,7 +803,7 @@ def select_top_slate(
             picked = articles[best_idx]
             selected.append(picked)
             selected_vecs.append(cand_vecs[best_idx])
-            selected_urls.add(picked.get("url", ""))
+            selected_urls.add(picked.get("canonical_url") or picked.get("url", ""))
             selected_desks.add(picked.get("editorial_desk", "lead_event"))
             src = picked.get("source_name", "Unknown")
             outlet_counts[src] = outlet_counts.get(src, 0) + 1

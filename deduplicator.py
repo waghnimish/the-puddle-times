@@ -81,15 +81,16 @@ def deduplicate(
 
         group = [articles[idx] for idx in group_indices]
         best = max(group, key=_richness_key)
+        best_url = best.get("canonical_url") or best.get("url", "")
 
         alternates = [
             {
                 "title": a.get("title", ""),
-                "url": a.get("url", ""),
+                "url": a.get("canonical_url") or a.get("url", ""),
                 "source_name": a.get("source_name", ""),
             }
             for a in group
-            if a.get("url") != best.get("url")
+            if (a.get("canonical_url") or a.get("url", "")) != best_url
         ]
         best["alternate_sources"] = alternates[:4]
         kept.append(best)

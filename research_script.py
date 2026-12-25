@@ -477,8 +477,8 @@ def _normalize_beat_queries(story: dict) -> list[str]:
     for q in raw_list:
         tokens = re.findall(r"[A-Za-z0-9]+", str(q))
         if tokens:
-            # Enforce max 2 words for reliable Pixabay AND-tag matching
-            cleaned.append(" ".join(tokens[:2]))
+            # Allow up to 5 words per query for richer media API retrieval
+            cleaned.append(" ".join(tokens[:5]))
 
     fallbacks = _fallback_beat_queries(story.get("headline") or story.get("title", ""))
     while len(cleaned) < 3:
@@ -635,7 +635,7 @@ def _score_and_rank_candidates(
             continue
         valid_pairs.append((cand, im))
     if not valid_pairs:
-        return [] if require_still_dims else [(c, None) for c in coerced[:max_items]]
+        return []
 
     meta_sims = _compute_metadata_text_sims([c for c, _ in valid_pairs], story_text)
     try:
@@ -878,7 +878,7 @@ def _collect_nasa_candidates(
     try:
         r = requests.get(
             "https://images-api.nasa.gov/search",
-            params={"q": search_q, "media_type": "image,video", "page_size": 10},
+            params={"q": search_q, "media_type": "image", "page_size": 10},
             headers={"User-Agent": "ThePuddleTimes/1.0 (+https://github.com/waghnimish/the-puddle-times)"},
             timeout=8,
         )
@@ -892,7 +892,8 @@ def _collect_nasa_candidates(
             thumb = links[0].get("href", "") if links else ""
             if not thumb or thumb in excl:
                 continue
-            m_type = "video" if data.get("media_type") == "video" else "image"
+            # NASA search links[0].href is always a static image preview (.jpg/.png), never an .mp4
+            m_type = "video" if _is_video_media(thumb) else "image"
             keywords = data.get("keywords") or []
             tags = ", ".join(str(k) for k in keywords) if isinstance(keywords, list) else str(keywords)
             title = str(data.get("title") or "")
@@ -1249,8 +1250,8 @@ def refresh_story_broll(
     raw_queries: list[str],
     script_path: Path = SCRIPT_FILE,
     meta_path: Path = META_FILE,
-) -> tuple[list[str], list[str]]:
-    """Re-fetch and CLIP-rank visuals for Story N using new queries (0 LLM tokens)."""
+) -> tuple[list[str], list[str], int]:
+    """Re-fetch and SigLIP-2-rank visuals for Story N using new queries (0 LLM tokens)."""
     if not meta_path.exists():
         raise ValueError("script_meta.json not found.")
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -1259,27 +1260,37 @@ def refresh_story_broll(
         raise ValueError(f"Story {story_num} not found (valid: 1–{len(stories)}).")
 
     target = dict(stories[story_num - 1])
+    headline = str(target.get("headline") or target.get("title") or "").strip()
     target["broll_queries"] = raw_queries
     target["image_urls"] = []
     norm_queries = _normalize_beat_queries(target)
     target["broll_queries"] = norm_queries
+    # Rebuild visual_beats so _extract_visual_beats uses the user's new queries instead of stale beats
+    new_beats = [
+        {"scene_description": f"{headline}. {q}".strip(". "), "search_query": q}
+        for q in norm_queries
+    ]
+    target["visual_beats"] = new_beats
 
     new_urls = enrich_story_images([target])[0]
+    distinct_count = int(target.get("distinct_visual_count", len(set(new_urls))))
     stories[story_num - 1]["broll_queries"] = norm_queries
+    stories[story_num - 1]["visual_beats"] = new_beats
     stories[story_num - 1]["image_urls"] = new_urls
+    stories[story_num - 1]["distinct_visual_count"] = distinct_count
     meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
     if script_path.exists():
         patched, ok = patch_script_broll(
             script_path.read_text(encoding="utf-8"),
             story_num,
-            len(new_urls),
+            distinct_count,
             norm_queries,
         )
         if ok:
             script_path.write_text(patched, encoding="utf-8")
 
-    return norm_queries, new_urls
+    return norm_queries, new_urls, distinct_count
 
 
 def _synthesize_script_json(client: genai.Client, prompt: str) -> tuple[dict, list[str]]:

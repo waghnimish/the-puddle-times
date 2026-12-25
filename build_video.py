@@ -175,6 +175,7 @@ def encode_frames_with_audio(
     duration: float,
     out_mp4: Path,
     normalize_loudness: bool = False,
+    fade_out_sec: float = 0.0,
 ):
     """
     Encode numbered frames + audio into uniform 1080x1920 25fps H.264/AAC MP4.
@@ -184,6 +185,9 @@ def encode_frames_with_audio(
     af_chain = "aresample=44100,aformat=channel_layouts=stereo"
     if normalize_loudness:
         af_chain = f"loudnorm=I=-16:TP=-1.5:LRA=11,{af_chain}"
+    if fade_out_sec > 0.0:
+        fade_start = max(0.0, duration - fade_out_sec)
+        af_chain = f"{af_chain},afade=t=out:st={fade_start:.2f}:d={fade_out_sec:.2f}"
     cmd = [
         "ffmpeg", "-y",
         "-framerate", str(FPS),
@@ -198,8 +202,13 @@ def encode_frames_with_audio(
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
 
 
-def render_dynamic_intro(out_mp4: Path, intro_duration_sec: float | None = None) -> float:
+def render_dynamic_intro(
+    out_mp4: Path,
+    intro_duration_sec: float | None = None,
+    total_stories: int = 5,
+) -> float:
     intro_audio = BRANDING_DIR / "intro_audio.wav"
+    intro_music = BRANDING_DIR / "intro_music.wav"
     ripple_mats = sorted((BRANDING_DIR / "ripple_cycle").glob("ripple_*.png"))
     if not intro_audio.exists() or not ripple_mats:
         logger.error("Cached branding intro assets missing. Run build_branding.py first.")
@@ -207,10 +216,20 @@ def render_dynamic_intro(out_mp4: Path, intro_duration_sec: float | None = None)
 
     target_dur = INTRO_DURATION_SEC if intro_duration_sec is None else float(intro_duration_sec)
     duration = max(0.5, target_dur)
+    is_short_intro = duration < 3.5
+    chosen_audio = intro_music if (is_short_intro and intro_music.exists()) else intro_audio
+    show_subtitle = not is_short_intro
+
     total_frames = max(1, int(round(duration * FPS)))
     date_label = datetime.now(IST).strftime("%A · %d %b %Y")
     escher_art = Image.open(ESCHER_PATH).convert("RGB")
-    base_banner = compose_start_banner_frame(escher_art, date_label, phase=0.0)
+    base_banner = compose_start_banner_frame(
+        escher_art,
+        date_label,
+        phase=0.0,
+        show_subtitle=show_subtitle,
+        total_stories=total_stories,
+    )
 
     cached_frames = []
     for r_path in ripple_mats:
@@ -222,7 +241,14 @@ def render_dynamic_intro(out_mp4: Path, intro_duration_sec: float | None = None)
         tmp_dir = Path(tmp)
         for idx in range(total_frames):
             cached_frames[idx % len(cached_frames)].save(tmp_dir / f"frame_{idx:05d}.jpg", quality=90)
-        encode_frames_with_audio(tmp_dir, intro_audio, duration, out_mp4, normalize_loudness=False)
+        encode_frames_with_audio(
+            tmp_dir,
+            chosen_audio,
+            duration,
+            out_mp4,
+            normalize_loudness=False,
+            fade_out_sec=0.35,
+        )
     return duration
 
 
@@ -443,18 +469,18 @@ def build_final_video(cold_open: bool = False):
     total_duration = 0.0
 
     # 1. Start Banner (2A) — skipped completely when `--cold-open` is active
+    total_stories = len(manifest)
     intro_dur = 0.0
     if cold_open:
         logger.info("⚡ Cold-open mode active: skipping Start Banner so Story 1 opens at 0:00.")
     else:
         intro_clip = OUTPUT_DIR / "temp_00_intro.mp4"
         logger.info(f"🎬 Rendering Start Banner (2A, {INTRO_DURATION_SEC:.2f}s)...")
-        intro_dur = render_dynamic_intro(intro_clip)
+        intro_dur = render_dynamic_intro(intro_clip, total_stories=total_stories)
         total_duration += intro_dur
         clips.append(intro_clip)
 
     # 2. Stories + Switchovers strictly between stories
-    total_stories = len(manifest)
     prog_start = 0.0 if cold_open else 0.05
     prog_span = 0.90 if cold_open else 0.85
     story_durations: list[float] = []
@@ -571,11 +597,12 @@ def build_final_video(cold_open: bool = False):
     concat_list.unlink(missing_ok=True)
 
     final_dur = get_audio_duration(final_output)
+    thumb_offset_ms = 1000 if cold_open else int(round((intro_dur + 1.2) * 1000))
     RENDER_META_FILE.write_text(
         json.dumps(
             {
                 "cold_open": cold_open,
-                "thumb_offset_ms": 1000 if cold_open else 2000,
+                "thumb_offset_ms": thumb_offset_ms,
                 "intro_duration_sec": round(intro_dur, 3),
                 "switchover_duration_sec": round(switchover_dur, 3),
                 "story_durations_sec": story_durations,

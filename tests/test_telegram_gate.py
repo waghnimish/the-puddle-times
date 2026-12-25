@@ -270,7 +270,7 @@ class TestTelegramGate(unittest.TestCase):
                 telegram_gate.run_gate2_telegram("tok", "123", 1)
                 self.assertEqual(mock_ref.call_count, 2)
                 sent_msgs = [c.args[2] for c in mock_send.call_args_list]
-                self.assertTrue(any("Updated Story 1 B-Roll (3 visuals): old forest · tree canopy · peat bog" in m for m in sent_msgs))
+                self.assertTrue(any("Updated Story 1 B-Roll (3 distinct visual(s)): old forest · tree canopy · peat bog" in m for m in sent_msgs))
                 self.assertTrue(any("Could not update Story 9 B-Roll" in m for m in sent_msgs))
 
 

@@ -689,7 +689,7 @@ def _hydrate_stub(
 
     image_urls = []
     seen_img = set()
-    for u in stub["rss_images"] + html_images:
+    for u in html_images + stub["rss_images"]:
         if u and u.startswith(("http://", "https://")) and u not in seen_img:
             seen_img.add(u)
             image_urls.append(u)

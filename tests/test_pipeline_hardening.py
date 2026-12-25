@@ -47,7 +47,7 @@ class TestPipelineHardening(unittest.TestCase):
             "broll_queries": ["industrial fishing trawler", "antarctica sea ice", "penguin"],
         }
         qs = research_script._normalize_beat_queries(story)
-        self.assertEqual(qs, ["industrial fishing", "antarctica sea", "penguin"])
+        self.assertEqual(qs, ["industrial fishing trawler", "antarctica sea ice", "penguin"])
 
         fallback_story = {"headline": "Super El Nino Deluges Southwest Highways"}
         f_qs = research_script._normalize_beat_queries(fallback_story)
@@ -391,8 +391,16 @@ class TestPipelineHardening(unittest.TestCase):
         from unittest.mock import MagicMock
         import generate_audio
 
+        import io
+        import wave
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(24000)
+            wf.writeframes(b"\x00\x00" * 120)
         part = MagicMock()
-        part.inline_data.data = b"RIFF" + b"\x00" * 100
+        part.inline_data.data = buf.getvalue()
         resp = MagicMock()
         resp.candidates = [MagicMock(content=MagicMock(parts=[part]))]
 
@@ -657,11 +665,12 @@ class TestPipelineHardening(unittest.TestCase):
                 encoding="utf-8",
             )
             with patch("research_script.enrich_story_images", return_value=[["https://new1.jpg", "https://new2.mp4", "https://new3.jpg"]]):
-                norm_qs, new_urls = research_script.refresh_story_broll(
+                norm_qs, new_urls, distinct_count = research_script.refresh_story_broll(
                     1, ["ice shelf", "arctic sea", "glacier cliff"], script_path=sp, meta_path=mp
                 )
             self.assertEqual(norm_qs, ["ice shelf", "arctic sea", "glacier cliff"])
             self.assertEqual(len(new_urls), 3)
+            self.assertEqual(distinct_count, 3)
             self.assertIn("Visuals: 3  |  B-Roll: ice shelf · arctic sea · glacier cliff*", sp.read_text(encoding="utf-8"))
             updated_meta = json.loads(mp.read_text(encoding="utf-8"))
             self.assertEqual(updated_meta["stories"][0]["image_urls"], new_urls)
@@ -822,8 +831,16 @@ class TestPipelineHardening(unittest.TestCase):
                 "## [0:25 - 0:44] Story 2: Two\n*Source: BBC*\n\nHello two.\n\n---\n",
                 encoding="utf-8",
             )
+            import io
+            import wave
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(24000)
+                wf.writeframes(b"\x00\x00" * 1200)
             fake_part = MagicMock()
-            fake_part.inline_data.data = b"RIFF" + b"\x00" * 2048
+            fake_part.inline_data.data = buf.getvalue()
             fake_resp = MagicMock()
             fake_resp.candidates = [MagicMock(content=MagicMock(parts=[fake_part]))]
             fake_client = MagicMock()
