@@ -15,6 +15,7 @@ Usage:
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
@@ -26,14 +27,16 @@ import re
 import sys
 import textwrap
 
+import numpy as np
 import requests
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from PIL import Image
 
+from scorer import compute_tfidf_vectors, cosine_sim_sparse
 from scraper import fetch_article_data
-from text_embedder import score_images_with_clip
+from text_embedder import score_images_with_clip, score_images_with_siglip
 
 logging.basicConfig(
     level=logging.INFO,
@@ -49,46 +52,150 @@ SCRIPT_FILE = Path("script.md")
 META_FILE = Path("script_meta.json")
 SCRIPT_FEEDBACK_FILE = Path("script_feedback.json")
 GEMINI_MODEL = "gemini-flash-lite-latest"
-MIN_CLIP_SCORE = 0.13
-VIDEO_TIEBREAKER_BONUS = 0.012
+MIN_CLIP_SCORE = float(os.environ.get("MIN_VISUAL_SCORE", "0.08"))
+TIER1_MIN_VISUAL_SCORE = float(os.environ.get("TIER1_MIN_VISUAL_SCORE", "0.08"))
+TIER1_MIN_SHORT_SIDE = 600
+MAX_ASPECT_RATIO = 2.6
+VIS_W_IMG = float(os.environ.get("VIS_W_IMG", "0.60"))
+VIS_W_META = float(os.environ.get("VIS_W_META", "0.25"))
+VIS_W_LOC = float(os.environ.get("VIS_W_LOC", "0.15"))
+VIS_W_MMR = float(os.environ.get("VIS_W_MMR", "0.35"))
+VIDEO_TIEBREAKER_BONUS = float(os.environ.get("VIDEO_TIEBREAKER_BONUS", "0.012"))
+
+
+@dataclass
+class MediaCandidate:
+    """Structured visual candidate carrying provenance, type, metadata, and location flags."""
+
+    url: str
+    thumb_url: str = ""
+    source_tier: int = 2
+    source_name: str = ""
+    media_type: str = "image"  # "image" | "video"
+    title: str = ""
+    description: str = ""
+    tags: str = ""
+    location_matched: bool = False
+
+    def metadata_text(self) -> str:
+        return " ".join(part.strip() for part in (self.title, self.description, self.tags) if part and str(part).strip())
 
 SYSTEM_PROMPT = textwrap.dedent("""
-    You are the research editor & scriptwriter for "The Puddle Times" (a 120-second vertical climate news digest).
+    You are the anchor, research editor, and scriptwriter for "The Puddle Times" — one cohesive ~100-second vertical spoken climate news broadcast.
 
     TASK:
-    Using the 5 approved stories below AND Google Search grounding to verify facts and check for recent updates:
-    1. For each of the 5 stories, write:
+    Draft all approved stories together as a single flowing episode. Optionally use Google Search grounding (when enabled) to verify facts and recent updates:
+    0. Write `episode_title`: A crisp, factual, active-verb headline for Story 1 (~40-52 characters, zero clickbait, no brand prefix, no `#Shorts` tag, no date suffix).
+    1. For each approved story (in the exact order given), populate:
+       - `index`: 1-based story index.
        - `headline`: Crisp, factual headline (<= 11 words) for the on-screen card.
-       - `vo_text`: Tight, punchy, objective journalistic narration (~46-52 words, 3 crisp sentences, targeting ~17-18s spoken runtime). Pack in concrete findings, figures, and real-world impacts from the story—never use vague filler like "tracks rapid environmental changes" or "poses a clear danger." Ground systemic critique in facts, policy, and accountability; avoid slogans or preaching.
-       - `broll_queries`: An array of EXACTLY 3 two-word concrete, photographable noun pairs—one aligned to each sentence beat of `vo_text`. Follow these visual journalism rules:
-         1. Depict the actual physical landscape, ecosystem, weather event, infrastructure, or affected human environment of that sentence beat.
-         2. Never use institutional or author-association props (do not query antennas, laboratories, microscopes, or computer screens just because NASA, a university, or researchers conducted the study—show the physical Earth system or community being studied).
-         3. Avoid ambiguous everyday object homonyms or literal metaphors that carry clinical/domestic meanings on stock sites; anchor queries in outdoor environmental, agricultural, civic, or industrial nouns (e.g., prefer "parched farmland" or "heatwave sun" over "thermometer reading", "grocery aisle" over "empty shelf").
-         Never use abstract words like "evidence", "policy", "research", "crisis", "impact", or "years".
-       - `location`: Optional short geographic anchor for place-specific stories (e.g. "Amazon Peru", "Fiji", "India"), or "" for global/non-place stories. Do NOT cram place names into `broll_queries`.
-    2. Select `key_stat` — whichever single climate metric or data point is MOST SIGNIFICANT today globally (it does NOT need to come from the 5 digest stories; it may come from broader today's climate headlines or verified telemetry). Do NOT pick atmospheric CO2 ppm, ocean surface temperature anomaly, Arctic sea ice extent, or sea level rise, as those already appear in the live telemetry grid below:
+       - `source_quote`: Copy the exact 1-sentence verbatim quote from the scraped article text that anchors the story's primary factual outcome, ruling, or headline statistic (including exact units and timeframe). Ground your narration directly in this quote before writing.
+       - `narration`: Unified spoken broadcast narration (~40-48 words across 3 crisp spoken sentences):
+         * Temporal accuracy: Compare each story's verified `Published (UTC)` date against `TODAY'S RUN DATE (UTC)`. Frame historical or modeled baseline years accurately in context (e.g., a newly published December 2026 study modeling 2023 grid data is a new study of 2023 grid conditions, never flattened into misleading present-tense breaking events).
+         * Spoken transitions: `Story 1` opens directly with a sharp, concrete lead hook — never open Story 1 with "Researchers publishing in..." or "Scientists warn that...". `Stories 2..N` open with a brief, natural 2-4 word geographic or thematic pivot (e.g., "In western Ecuador,", "Further north,", "On the legal front,", "Across the Pacific,") so the episode flows as one broadcast rather than isolated flashcards.
+         * Ear-first density & TTS clarity: Cap spoken narration at 1-2 core numbers maximum per story. Convert awkward raw calendar ranges ("between 1900 and 2014") into plain spoken durations ("over the past century"). Prefer clear everyday words over TTS-fragile homographs ("floods" / "downpours" over "deluges").
+         * Concrete closing beat: Sentence 3 MUST land on a concrete real-world stake, named place, or action rather than abstract boilerplate like "authorities must adapt monitoring infrastructure."
+         * Ground systemic critique in facts, policy, and accountability; avoid slogans or preaching.
+       - `visual_beats`: An array of EXACTLY 3 paired visual beat objects — one aligned to each sentence beat of `narration`:
+         * `scene_description`: A concrete 12-18 word visual sentence describing the physical scene, weather/condition, action, and geographic setting (e.g., "Muddy landslide debris blocking a wet Andean mountain highway under heavy overcast rain clouds"). Never use abstract words or institutional/author props (antennas, labs, microscopes, screens).
+         * `search_query`: A concise 3-5 word retrieval string tailored for media search APIs (e.g., "landslide debris mountain road rain").
+       - `location`: Optional short geographic anchor for place-specific stories (e.g. "Amazon Peru", "Fiji", "India"), or "" for global/non-place stories. Do NOT cram place names into `search_query`.
+    2. Select `key_stat` — whichever single climate metric or data point is MOST SIGNIFICANT today globally (it does NOT need to come from the digest stories). Do NOT pick atmospheric CO2 ppm, ocean surface temperature anomaly, Arctic sea ice extent, or sea level rise, as those already appear in the live telemetry grid:
        - `number`: Short bold figure (e.g. "4x", "+1.52 C", "30%", "$7B")
        - `description`: 1 crisp sentence explaining why it matters (<= 18 words)
        - `source`: Authoritative data/news source (e.g. "COPERNICUS", "NATURE CLIMATE CHANGE", "UNEP")
 
-    Keep token usage minimal. Output ONLY a valid JSON object matching this exact schema:
-    {
-      "stories": [
-        {
-          "index": 1,
-          "headline": "...",
-          "vo_text": "...",
-          "broll_queries": ["two words", "two words", "two words"],
-          "location": ""
-        }
-      ],
-      "key_stat": {
-        "number": "...",
-        "description": "...",
-        "source": "..."
-      }
-    }
+    Output ONLY a valid JSON object matching the response schema.
 """).strip()
+
+SCRIPT_RESPONSE_SCHEMA = types.Schema(
+    type=types.Type.OBJECT,
+    required=["episode_title", "stories", "key_stat"],
+    property_ordering=["episode_title", "stories", "key_stat"],
+    properties={
+        "episode_title": types.Schema(
+            type=types.Type.STRING,
+            description=(
+                "Crisp, factual, active-verb headline for Story 1 (~40-52 characters, "
+                "zero clickbait, no brand prefix, no #Shorts tag, no date suffix)."
+            ),
+        ),
+        "stories": types.Schema(
+            type=types.Type.ARRAY,
+            items=types.Schema(
+                type=types.Type.OBJECT,
+                required=["index", "headline", "source_quote", "narration", "visual_beats"],
+                property_ordering=[
+                    "index",
+                    "headline",
+                    "source_quote",
+                    "narration",
+                    "visual_beats",
+                    "location",
+                ],
+                properties={
+                    "index": types.Schema(type=types.Type.INTEGER),
+                    "headline": types.Schema(type=types.Type.STRING),
+                    "source_quote": types.Schema(
+                        type=types.Type.STRING,
+                        description=(
+                            "Exact 1-sentence verbatim quote from the scraped article text "
+                            "anchoring the primary factual outcome, ruling, or headline statistic "
+                            "(including exact units and timeframe)."
+                        ),
+                    ),
+                    "narration": types.Schema(
+                        type=types.Type.STRING,
+                        description="Spoken broadcast narration (~40-48 words, 3 crisp sentences).",
+                    ),
+                    "visual_beats": types.Schema(
+                        type=types.Type.ARRAY,
+                        items=types.Schema(
+                            type=types.Type.OBJECT,
+                            required=["scene_description", "search_query"],
+                            property_ordering=["scene_description", "search_query"],
+                            properties={
+                                "scene_description": types.Schema(
+                                    type=types.Type.STRING,
+                                    description="Concrete 12-18 word physical scene, weather/condition, action, and setting.",
+                                ),
+                                "search_query": types.Schema(
+                                    type=types.Type.STRING,
+                                    description="Concise 3-5 word retrieval string for media search APIs.",
+                                ),
+                            },
+                        ),
+                    ),
+                    "location": types.Schema(type=types.Type.STRING),
+                },
+            ),
+        ),
+        "key_stat": types.Schema(
+            type=types.Type.OBJECT,
+            required=["number", "description", "source"],
+            property_ordering=["number", "description", "source"],
+            properties={
+                "number": types.Schema(type=types.Type.STRING),
+                "description": types.Schema(type=types.Type.STRING),
+                "source": types.Schema(type=types.Type.STRING),
+            },
+        ),
+    },
+)
+
+_ABSTRACT_OPEN_RE = re.compile(
+    r"^\s*(?:researchers?\s+(?:publishing|in|found|warn)|scientists?\s+(?:warn|find|report|say)|"
+    r"a\s+new\s+(?:study|modeling\s+study|analysis|paper)|using\s+(?:satellite|model|climate)\s+data|"
+    r"study\s+(?:finds|shows|models|estimates))\b",
+    re.IGNORECASE,
+)
+_CONCRETE_EVENT_RE = re.compile(
+    r"\b(?:ruled|court|tribunal|verdict|sued|lawsuit|passed|rejected|banned|approved|enacted|"
+    r"signed|struck|strike|protest|blockade|evacuated|displaced|flood|floods|flooding|"
+    r"wildfire|storm|cyclone|hurricane|typhoon|landslide|drought|heatwave|spill|collapse|"
+    r"blackout|shutdown|launched|restored|downpour|deluge|record\s+heat)\b",
+    re.IGNORECASE,
+)
 
 
 def now_ist() -> datetime:
@@ -188,15 +295,115 @@ def load_script_feedback(n: int = 4) -> str:
     return "\n".join(lines)
 
 
-def build_research_prompt(stories: list[dict], broader_headlines: list[str]) -> str:
-    blocks = [f"APPROVED {len(stories)} STORIES:\n"]
+def _is_custom_pick_order(picked_indices: list[int] | None) -> bool:
+    if not picked_indices or len(picked_indices) < 2:
+        return False
+    return picked_indices != sorted(picked_indices)
+
+
+def _immediacy_score(story: dict) -> float:
+    """Favor concrete real-world events/rulings over methodology-first academic abstracts."""
+    title = (story.get("title") or "").strip()
+    lead = (story.get("lead_summary") or story.get("summary") or story.get("content") or "")[:300]
+    combined = f"{title}. {lead}"
+
+    score = float(len(_CONCRETE_EVENT_RE.findall(combined))) * 1.5
+    if _ABSTRACT_OPEN_RE.search(title) or _ABSTRACT_OPEN_RE.search(lead):
+        score -= 3.5
+
+    desk = story.get("editorial_desk", "")
+    if desk == "lead_event":
+        score += 2.0
+    elif desk == "accountability_agency":
+        score += 1.2
+    elif desk == "earth_science":
+        score -= 0.8
+
+    if story.get("scale_mode") == "acute_mass_toll":
+        score += 1.0
+    elif story.get("scale_mode") == "structural_precedent":
+        score += 0.8
+    return score
+
+
+def order_stories_for_lead_immediacy(
+    stories: list[dict],
+    picked_indices: list[int] | None = None,
+) -> list[dict]:
+    """
+    Order approved stories for Stage 2 drafting.
+    Preserves explicit custom non-ascending Gate 1 permutations (e.g. [4, 1, 2]).
+    Otherwise promotes the highest-immediacy concrete event to Story 1 and orders
+    remaining stories to avoid adjacent identical editorial desks where possible.
+    """
+    if len(stories) <= 1:
+        return list(stories)
+
+    inferred = picked_indices
+    if inferred is None and all(isinstance(s.get("gate1_index"), int) for s in stories):
+        inferred = [int(s["gate1_index"]) for s in stories]
+
+    if _is_custom_pick_order(inferred):
+        return list(stories)
+
+    ranked = sorted(enumerate(stories), key=lambda pair: (_immediacy_score(pair[1]), -pair[0]), reverse=True)
+    ordered = [ranked[0][1]]
+    remaining = [s for _, s in ranked[1:]]
+
+    while remaining:
+        prev_desk = ordered[-1].get("editorial_desk", "")
+        next_idx = 0
+        if prev_desk:
+            for i, cand in enumerate(remaining):
+                if cand.get("editorial_desk", "") != prev_desk:
+                    next_idx = i
+                    break
+        ordered.append(remaining.pop(next_idx))
+    return ordered
+
+
+def _norm_for_overlap(text: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", (text or "").lower())).strip()
+
+
+def check_source_quote_overlap(source_quote: str, article_text: str) -> tuple[bool, float]:
+    """
+    Non-blocking grounding check comparing source_quote against scraped article text.
+    Returns (passes_check, overlap_ratio).
+    """
+    norm_q = _norm_for_overlap(source_quote)
+    norm_a = _norm_for_overlap(article_text)
+    if not norm_q:
+        return False, 0.0
+    if not norm_a:
+        return False, 0.0
+    if norm_q in norm_a:
+        return True, 1.0
+    q_tokens = set(norm_q.split())
+    a_tokens = set(norm_a.split())
+    overlap = len(q_tokens & a_tokens) / max(1, len(q_tokens))
+    return overlap >= 0.70, round(overlap, 3)
+
+
+def build_research_prompt(
+    stories: list[dict],
+    broader_headlines: list[str],
+    run_date_utc: str | None = None,
+) -> str:
+    today_utc = run_date_utc or now_ist().astimezone(ZoneInfo("UTC")).strftime("%Y-%m-%d")
+    blocks = [
+        f"TODAY'S RUN DATE (UTC): {today_utc}",
+        f"APPROVED {len(stories)} STORIES:\n",
+    ]
     for i, story in enumerate(stories, 1):
         content = (story.get("content") or story.get("summary") or "")[:3500]
+        pub_date = story.get("published_at_utc") or (story.get("published_at") or "")[:10] or "unknown"
         blocks.append(textwrap.dedent(f"""
             [Story {i}]
             Title: {story['title']}
             Source: {story.get('source_name', 'Unknown')}
-            URL: {story.get('url', '')}
+            Published (UTC): {pub_date}
+            URL: {story.get('canonical_url') or story.get('url', '')}
             Text: {content}
         """).strip())
 
@@ -208,7 +415,7 @@ def build_research_prompt(stories: list[dict], broader_headlines: list[str]) -> 
     if few_shot:
         blocks.append(few_shot)
 
-    blocks.append("\nVerify key facts via Google Search and return ONLY the JSON object.")
+    blocks.append("\nDraft the cohesive broadcast and return ONLY the JSON object matching the schema.")
     return "\n\n".join(blocks)
 
 
@@ -304,44 +511,183 @@ def _is_video_media(url: str) -> bool:
     return url.lower().split("?")[0].endswith((".mp4", ".mov", ".webm"))
 
 
-def _rank_candidates_with_clip(
-    candidates: list[tuple[str, str]],
+def _coerce_media_candidate(item: MediaCandidate | tuple[str, str]) -> MediaCandidate:
+    if isinstance(item, MediaCandidate):
+        return item
+    m_url, t_url = item
+    return MediaCandidate(
+        url=m_url,
+        thumb_url=t_url or m_url,
+        source_tier=2,
+        source_name="legacy",
+        media_type="video" if _is_video_media(m_url) else "image",
+    )
+
+
+def _location_specificity_score(cand: MediaCandidate, location: str) -> float:
+    """Reward candidates returned via location-scoped query or mentioning location in metadata."""
+    if cand.location_matched:
+        return 1.0
+    loc = re.sub(r"\s+", " ", (location or "").lower()).strip()
+    if not loc:
+        return 0.0
+    meta = cand.metadata_text().lower()
+    if loc in meta:
+        return 1.0
+    tokens = [t for t in re.findall(r"[a-z0-9]{3,}", loc)]
+    if tokens and all(t in meta for t in tokens):
+        return 0.8
+    return 0.0
+
+
+def _compute_metadata_text_sims(candidates: list[MediaCandidate], story_text: str) -> list[float]:
+    """Compute offline TF-IDF cosine similarity between candidate metadata and story text."""
+    if not candidates or not (story_text or "").strip():
+        return [0.0] * len(candidates)
+    texts = [story_text] + [c.metadata_text() for c in candidates]
+    vecs = compute_tfidf_vectors(texts)
+    story_vec = vecs[0]
+    return [cosine_sim_sparse(story_vec, cv) for cv in vecs[1:]]
+
+
+def _pick_with_visual_mmr(
+    scored_items: list[tuple[MediaCandidate, float, np.ndarray | None]],
+    selected_embs: list[np.ndarray],
+    max_items: int = 1,
+    w_mmr: float = VIS_W_MMR,
+) -> list[tuple[MediaCandidate, np.ndarray | None]]:
+    """Greedily pick up to max_items while penalizing near-duplicate SigLIP 2 image embeddings."""
+    remaining = list(scored_items)
+    picked: list[tuple[MediaCandidate, np.ndarray | None]] = []
+    cur_embs = list(selected_embs)
+    while remaining and len(picked) < max_items:
+        best_i = 0
+        best_val = float("-inf")
+        for i, (_, base_sc, emb) in enumerate(remaining):
+            max_sim = 0.0
+            if emb is not None and cur_embs:
+                max_sim = max(float(np.dot(emb, se)) for se in cur_embs)
+            eff = base_sc - w_mmr * max(0.0, max_sim)
+            if eff > best_val:
+                best_val = eff
+                best_i = i
+        chosen_cand, _, chosen_emb = remaining.pop(best_i)
+        picked.append((chosen_cand, chosen_emb))
+        if chosen_emb is not None:
+            cur_embs.append(chosen_emb)
+    return picked
+
+
+def _validate_still_image(
+    im: Image.Image,
+    min_short_side: int = TIER1_MIN_SHORT_SIDE,
+    max_aspect: float = MAX_ASPECT_RATIO,
+) -> bool:
+    """Validate that a still image has >= min_short_side and non-extreme aspect ratio."""
+    w, h = im.size
+    if min(w, h) < min_short_side:
+        return False
+    ratio = max(w, h) / max(1, min(w, h))
+    return ratio <= max_aspect
+
+
+def _strip_html_mini(raw: str) -> str:
+    if not raw:
+        return ""
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", str(raw))).strip()
+
+
+def _score_and_rank_candidates(
+    candidates: list[MediaCandidate | tuple[str, str]],
     positive_prompt: str,
     exclude_urls: set[str],
     max_items: int = 1,
     min_score: float = MIN_CLIP_SCORE,
     video_bonus: float = VIDEO_TIEBREAKER_BONUS,
-) -> list[str]:
+    location: str = "",
+    story_text: str = "",
+    selected_embs: list[np.ndarray] | None = None,
+    require_still_dims: bool = False,
+) -> list[tuple[MediaCandidate, np.ndarray | None]]:
     """
-    Given [(media_url, thumb_url), ...], fetch thumbnails concurrently and rank
-    their actual pixels with local CLIP against `positive_prompt`, rejecting
-    visuals below `min_score` and applying a tiny `video_bonus` tie-breaker.
+    Score candidates using zero-bandwidth preview thumbnails:
+      visual_score = W_IMG * siglip2_sim(pixels_or_preview, scene_description)
+                   + W_META * text_sim(metadata_text, story_text)
+                   + W_LOC * location_specificity_score(c, location)
+    Applies VIDEO_TIEBREAKER_BONUS (strictly < W_LOC) and intra-story Visual MMR.
     """
-    filtered = [(m_url, t_url) for m_url, t_url in candidates if m_url and m_url not in exclude_urls]
-    if not filtered:
+    coerced = [
+        _coerce_media_candidate(item)
+        for item in candidates
+        if item and (_coerce_media_candidate(item).url not in exclude_urls)
+    ]
+    if not coerced:
         return []
 
-    with ThreadPoolExecutor(max_workers=min(8, len(filtered))) as pool:
-        thumbs = list(pool.map(lambda item: _download_thumb(item[1]), filtered))
+    with ThreadPoolExecutor(max_workers=min(8, len(coerced))) as pool:
+        thumbs = list(pool.map(lambda c: _download_thumb(c.thumb_url or c.url), coerced))
 
-    valid_pairs: list[tuple[str, Image.Image]] = [
-        (m_url, im) for (m_url, _), im in zip(filtered, thumbs) if im is not None
-    ]
+    valid_pairs: list[tuple[MediaCandidate, Image.Image]] = []
+    for cand, im in zip(coerced, thumbs):
+        if im is None:
+            continue
+        if require_still_dims and cand.media_type == "image" and not _validate_still_image(im):
+            continue
+        valid_pairs.append((cand, im))
     if not valid_pairs:
-        return [m_url for m_url, _ in filtered[:max_items]]
+        return [] if require_still_dims else [(c, None) for c in coerced[:max_items]]
 
+    meta_sims = _compute_metadata_text_sims([c for c, _ in valid_pairs], story_text)
     try:
-        scores = score_images_with_clip([im for _, im in valid_pairs], positive_prompt=positive_prompt)
-        passing = [
-            (url, sc + (video_bonus if _is_video_media(url) else 0.0))
-            for (url, _), sc in zip(valid_pairs, scores)
-            if sc >= min_score
-        ]
-        passing.sort(key=lambda pair: pair[1], reverse=True)
-        return [url for url, _ in passing[:max_items]]
+        img_scores, img_embs = score_images_with_siglip(
+            [im for _, im in valid_pairs],
+            positive_prompt=positive_prompt,
+        )
     except Exception as exc:
-        logger.warning(f"CLIP visual ranking fallback to default order: {exc}")
-        return [u for u, _ in valid_pairs[:max_items]]
+        logger.warning(f"SigLIP 2 visual ranking fallback to metadata/default order: {exc}")
+        return [(c, None) for c, _ in valid_pairs[:max_items]]
+
+    passing: list[tuple[MediaCandidate, float, np.ndarray | None]] = []
+    for i, ((cand, _), img_sc, meta_sc) in enumerate(zip(valid_pairs, img_scores, meta_sims)):
+        if img_sc < min_score:
+            continue
+        loc_sc = _location_specificity_score(cand, location)
+        if story_text or location:
+            total = VIS_W_IMG * img_sc + VIS_W_META * meta_sc + VIS_W_LOC * loc_sc
+        else:
+            total = img_sc
+        if cand.media_type == "video":
+            total += min(video_bonus, max(0.0, VIS_W_LOC - 0.01))
+        emb = img_embs[i] if len(img_embs) > i else None
+        passing.append((cand, total, emb))
+
+    return _pick_with_visual_mmr(passing, selected_embs or [], max_items=max_items)
+
+
+def _rank_candidates_with_clip(
+    candidates: list[MediaCandidate | tuple[str, str]],
+    positive_prompt: str,
+    exclude_urls: set[str],
+    max_items: int = 1,
+    min_score: float = MIN_CLIP_SCORE,
+    video_bonus: float = VIDEO_TIEBREAKER_BONUS,
+    location: str = "",
+    story_text: str = "",
+    selected_embs: list[np.ndarray] | None = None,
+) -> list[str]:
+    """Rank candidates via SigLIP 2 + metadata + location specificity and return winning URLs."""
+    ranked = _score_and_rank_candidates(
+        candidates,
+        positive_prompt=positive_prompt,
+        exclude_urls=exclude_urls,
+        max_items=max_items,
+        min_score=min_score,
+        video_bonus=video_bonus,
+        location=location,
+        story_text=story_text,
+        selected_embs=selected_embs,
+    )
+    return [cand.url for cand, _ in ranked]
 
 
 def _pixabay_thumb_url(hit: dict, chosen_vid: dict) -> str:
@@ -362,8 +708,8 @@ def _collect_pixabay_candidates(
     query: str,
     api_key: str,
     exclude_urls: set[str],
-) -> list[tuple[str, str]]:
-    """Collect raw (mp4_url, thumb_url) candidates from Pixabay film search."""
+) -> list[MediaCandidate]:
+    """Collect structured video MediaCandidates from Pixabay film search (Tier 2)."""
     if not api_key or not query:
         return []
     try:
@@ -381,13 +727,23 @@ def _collect_pixabay_candidates(
         )
         if not r.ok:
             return []
-        candidates: list[tuple[str, str]] = []
+        candidates: list[MediaCandidate] = []
         for hit in r.json().get("hits", []):
             vids = hit.get("videos") or {}
             chosen = vids.get("medium") or vids.get("small") or vids.get("large") or {}
             url = chosen.get("url")
             if url and url not in exclude_urls:
-                candidates.append((url, _pixabay_thumb_url(hit, chosen)))
+                candidates.append(
+                    MediaCandidate(
+                        url=url,
+                        thumb_url=_pixabay_thumb_url(hit, chosen),
+                        source_tier=2,
+                        source_name="pixabay_video",
+                        media_type="video",
+                        title=str(hit.get("tags") or ""),
+                        tags=str(hit.get("tags") or ""),
+                    )
+                )
         return candidates
     except Exception:
         return []
@@ -397,8 +753,8 @@ def _collect_pixabay_photo_candidates(
     query: str,
     api_key: str,
     exclude_urls: set[str],
-) -> list[tuple[str, str]]:
-    """Collect raw (image_url, thumb_url) candidates from Pixabay photo search."""
+) -> list[MediaCandidate]:
+    """Collect structured photo MediaCandidates from Pixabay photo search (Tier 3 fallback)."""
     if not api_key or not query:
         return []
     try:
@@ -417,12 +773,22 @@ def _collect_pixabay_photo_candidates(
         )
         if not r.ok:
             return []
-        candidates: list[tuple[str, str]] = []
+        candidates: list[MediaCandidate] = []
         for hit in r.json().get("hits", []):
             media_url = hit.get("largeImageURL") or hit.get("webformatURL")
             thumb_url = hit.get("previewURL") or hit.get("webformatURL") or media_url
             if media_url and media_url not in exclude_urls:
-                candidates.append((media_url, thumb_url))
+                candidates.append(
+                    MediaCandidate(
+                        url=media_url,
+                        thumb_url=thumb_url,
+                        source_tier=3,
+                        source_name="pixabay_photo",
+                        media_type="image",
+                        title=str(hit.get("tags") or ""),
+                        tags=str(hit.get("tags") or ""),
+                    )
+                )
         return candidates
     except Exception:
         return []
@@ -435,7 +801,7 @@ def _fetch_pixabay_broll(
     exclude_urls: set[str],
     max_items: int = 1,
 ) -> list[str]:
-    """Fetch royalty-free HD B-roll MP4 URLs from Pixabay, pixel-ranked by local CLIP."""
+    """Fetch royalty-free HD B-roll MP4 URLs from Pixabay, ranked by SigLIP 2."""
     candidates = _collect_pixabay_candidates(query, api_key, exclude_urls)
     return _rank_candidates_with_clip(candidates, positive_prompt, exclude_urls, max_items=max_items)
 
@@ -443,8 +809,9 @@ def _fetch_pixabay_broll(
 def _collect_wikimedia_candidates(
     query: str,
     exclude_urls: set[str] | None = None,
-) -> list[tuple[str, str]]:
-    """Collect raw (image_url, thumb_url) candidates from Wikimedia Commons."""
+    location_matched: bool = False,
+) -> list[MediaCandidate]:
+    """Collect structured MediaCandidates from Wikimedia Commons preserving title/description/categories."""
     if not query:
         return []
     excl = exclude_urls or set()
@@ -458,7 +825,7 @@ def _collect_wikimedia_candidates(
                 "gsrnamespace": 6,
                 "gsrlimit": 12,
                 "prop": "imageinfo",
-                "iiprop": "url|size|mime",
+                "iiprop": "url|size|mime|extmetadata",
                 "iiurlwidth": 1080,
                 "format": "json",
             },
@@ -468,15 +835,182 @@ def _collect_wikimedia_candidates(
         if not r.ok:
             return []
         pages = (r.json().get("query") or {}).get("pages") or {}
-        candidates: list[tuple[str, str]] = []
+        candidates: list[MediaCandidate] = []
         for page in pages.values():
             info = (page.get("imageinfo") or [{}])[0]
             mime = info.get("mime", "")
             w = info.get("width", 0)
             h = info.get("height", 0)
             u = info.get("thumburl") or info.get("url")
-            if u and u not in excl and mime in ("image/jpeg", "image/png") and w >= 600 and h >= 400:
-                candidates.append((u, u))
+            if not (u and u not in excl and mime in ("image/jpeg", "image/png") and w >= 600 and h >= 400):
+                continue
+            ext = info.get("extmetadata") or {}
+            desc = _strip_html_mini((ext.get("ImageDescription") or {}).get("value", ""))
+            cats = _strip_html_mini((ext.get("Categories") or {}).get("value", ""))
+            candidates.append(
+                MediaCandidate(
+                    url=u,
+                    thumb_url=u,
+                    source_tier=2,
+                    source_name="wikimedia",
+                    media_type="image",
+                    title=str(page.get("title") or "").replace("File:", "").strip(),
+                    description=desc[:300],
+                    tags=cats[:200],
+                    location_matched=location_matched,
+                )
+            )
+        return candidates
+    except Exception:
+        return []
+
+
+def _collect_nasa_candidates(
+    query: str,
+    exclude_urls: set[str] | None = None,
+    location: str = "",
+) -> list[MediaCandidate]:
+    """Collect structured MediaCandidates from the keyless NASA Images & Video API (Tier 2)."""
+    search_q = f"{location} {query}".strip() if location else query
+    if not search_q:
+        return []
+    excl = exclude_urls or set()
+    try:
+        r = requests.get(
+            "https://images-api.nasa.gov/search",
+            params={"q": search_q, "media_type": "image,video", "page_size": 10},
+            headers={"User-Agent": "ThePuddleTimes/1.0 (+https://github.com/waghnimish/the-puddle-times)"},
+            timeout=8,
+        )
+        if not r.ok:
+            return []
+        items = ((r.json().get("collection") or {}).get("items")) or []
+        candidates: list[MediaCandidate] = []
+        for item in items:
+            data = (item.get("data") or [{}])[0]
+            links = item.get("links") or []
+            thumb = links[0].get("href", "") if links else ""
+            if not thumb or thumb in excl:
+                continue
+            m_type = "video" if data.get("media_type") == "video" else "image"
+            keywords = data.get("keywords") or []
+            tags = ", ".join(str(k) for k in keywords) if isinstance(keywords, list) else str(keywords)
+            title = str(data.get("title") or "")
+            desc = str(data.get("description") or "")[:300]
+            loc_hit = bool(location) and location.lower() in f"{title} {desc} {tags}".lower()
+            candidates.append(
+                MediaCandidate(
+                    url=thumb,
+                    thumb_url=thumb,
+                    source_tier=2,
+                    source_name="nasa",
+                    media_type=m_type,
+                    title=title,
+                    description=desc,
+                    tags=tags,
+                    location_matched=loc_hit,
+                )
+            )
+        return candidates
+    except Exception:
+        return []
+
+
+def _collect_openverse_candidates(
+    query: str,
+    exclude_urls: set[str] | None = None,
+    location: str = "",
+) -> list[MediaCandidate]:
+    """Collect structured MediaCandidates from the keyless Openverse API (Tier 2)."""
+    search_q = f"{location} {query}".strip() if location else query
+    if not search_q:
+        return []
+    excl = exclude_urls or set()
+    try:
+        r = requests.get(
+            "https://api.openverse.org/v1/images/",
+            params={"q": search_q, "page_size": 10},
+            headers={"User-Agent": "ThePuddleTimes/1.0 (+https://github.com/waghnimish/the-puddle-times)"},
+            timeout=8,
+        )
+        if not r.ok:
+            return []
+        candidates: list[MediaCandidate] = []
+        for item in r.json().get("results") or []:
+            url = item.get("url") or item.get("thumbnail")
+            if not url or url in excl:
+                continue
+            thumb = item.get("thumbnail") or url
+            raw_tags = item.get("tags") or []
+            tags = ", ".join(
+                t.get("name", "") if isinstance(t, dict) else str(t)
+                for t in raw_tags
+            ).strip(", ")
+            title = str(item.get("title") or "")
+            loc_hit = bool(location) and location.lower() in f"{title} {tags}".lower()
+            candidates.append(
+                MediaCandidate(
+                    url=url,
+                    thumb_url=thumb,
+                    source_tier=2,
+                    source_name="openverse",
+                    media_type="image",
+                    title=title,
+                    tags=tags,
+                    location_matched=loc_hit,
+                )
+            )
+        return candidates
+    except Exception:
+        return []
+
+
+def _collect_coverr_candidates(
+    query: str,
+    exclude_urls: set[str] | None = None,
+    location: str = "",
+) -> list[MediaCandidate]:
+    """Collect structured video MediaCandidates from Coverr (gracefully skips if COVERR_API_KEY unset)."""
+    api_key = os.getenv("COVERR_API_KEY", "").strip()
+    if not api_key or not query:
+        return []
+    excl = exclude_urls or set()
+    try:
+        r = requests.get(
+            "https://api.coverr.co/videos",
+            params={"query": query, "page_size": 8},
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "User-Agent": "ThePuddleTimes/1.0 (+https://github.com/waghnimish/the-puddle-times)",
+            },
+            timeout=8,
+        )
+        if not r.ok:
+            return []
+        candidates: list[MediaCandidate] = []
+        for hit in r.json().get("hits") or r.json().get("videos") or []:
+            urls = hit.get("urls") or {}
+            mp4 = urls.get("mp4_download") or urls.get("mp4") or hit.get("mp4")
+            thumb = hit.get("thumbnail") or hit.get("poster") or ""
+            if not mp4 or mp4 in excl:
+                continue
+            tags_val = hit.get("tags") or ""
+            tags = ", ".join(str(t) for t in tags_val) if isinstance(tags_val, list) else str(tags_val)
+            title = str(hit.get("title") or "")
+            loc_hit = bool(location) and location.lower() in f"{title} {tags}".lower()
+            candidates.append(
+                MediaCandidate(
+                    url=mp4,
+                    thumb_url=thumb or mp4,
+                    source_tier=2,
+                    source_name="coverr",
+                    media_type="video",
+                    title=title,
+                    description=str(hit.get("description") or "")[:200],
+                    tags=tags,
+                    location_matched=loc_hit,
+                )
+            )
         return candidates
     except Exception:
         return []
@@ -488,10 +1022,10 @@ def _fetch_wikimedia_images(
     exclude_urls: set[str] | None = None,
     max_items: int = 1,
 ) -> list[str]:
-    """Fetch free CC/public-domain photos from Wikimedia Commons (0 API key), pixel-ranked by CLIP."""
+    """Fetch free CC/public-domain photos from Wikimedia Commons (0 API key), ranked by SigLIP 2."""
     excl = exclude_urls or set()
     candidates = _collect_wikimedia_candidates(query, excl)
-    prompt = positive_prompt or f"Documentary news photojournalism: {query}"
+    prompt = positive_prompt or query
     return _rank_candidates_with_clip(candidates, prompt, excl, max_items=max_items)
 
 
@@ -500,33 +1034,98 @@ def _split_vo_sentences(vo_text: str) -> list[str]:
     return sents or [vo_text]
 
 
+def _verify_media_asset(cand: MediaCandidate) -> bool:
+    """Pre-verify that a winning image/video URL is downloadable and meets dimension/stream checks."""
+    url = cand.url
+    if not url:
+        return False
+    try:
+        resp = requests.get(
+            url,
+            timeout=10,
+            headers={"User-Agent": "ThePuddleTimes/1.0 (+https://github.com/waghnimish/the-puddle-times)"},
+        )
+        if not resp.ok or not resp.content:
+            return False
+        if cand.media_type == "video" or _is_video_media(url):
+            return len(resp.content) > 1024
+        with Image.open(BytesIO(resp.content)) as im:
+            im.load()
+            return _validate_still_image(im)
+    except Exception:
+        return False
+
+
+def _extract_visual_beats(story: dict) -> list[dict[str, str]]:
+    """Normalize visual_beats into 3 {scene_description, search_query} dicts."""
+    headline = (story.get("headline") or story.get("title") or "").strip()
+    vo_sents = _split_vo_sentences(story.get("vo_text") or story.get("narration") or "")
+    legacy_qs = _normalize_beat_queries(story)
+    raw_beats = story.get("visual_beats") or []
+
+    beats: list[dict[str, str]] = []
+    for i in range(3):
+        item = raw_beats[i] if i < len(raw_beats) and isinstance(raw_beats[i], dict) else {}
+        scene = str(item.get("scene_description") or "").strip()
+        query = str(item.get("search_query") or "").strip()
+        if not scene:
+            scene = f"{headline}. {vo_sents[min(i, len(vo_sents) - 1)]}".strip(". ")
+        if not query:
+            query = legacy_qs[min(i, len(legacy_qs) - 1)]
+        beats.append({"scene_description": scene, "search_query": query})
+    return beats
+
+
 def _pool_and_rank_beat(
     query: str,
     pixabay_key: str,
     clip_prompt: str,
     seen_urls: set[str],
     location: str = "",
-) -> list[str]:
-    """Gather Pixabay MP4s, Pixabay Photos, and Wikimedia photos concurrently and rank head-to-head."""
-    wiki_query = f"{location} {query}".strip() if location else query
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        f_pix_vid = pool.submit(_collect_pixabay_candidates, query, pixabay_key, seen_urls)
-        f_pix_img = pool.submit(_collect_pixabay_photo_candidates, query, pixabay_key, seen_urls)
-        f_wiki = pool.submit(_collect_wikimedia_candidates, wiki_query, seen_urls)
-        wiki_cands = f_wiki.result()
-        if not wiki_cands and location:
-            wiki_cands = _collect_wikimedia_candidates(query, seen_urls)
-        combined = f_pix_vid.result() + f_pix_img.result() + wiki_cands
-    return _rank_candidates_with_clip(combined, clip_prompt, seen_urls, max_items=1)
-
-
-def enrich_story_images(stories: list[dict]) -> list[list[str]]:
+    story_text: str = "",
+    selected_embs: list[np.ndarray] | None = None,
+    tier: int = 2,
+) -> list[tuple[MediaCandidate, np.ndarray | None]]:
     """
-    Build up to 3 beat-aligned visuals per story:
-      1. Clean article/alternate-source editorial photos (<figure>/<article>/og:image only).
-      2. For remaining slots, pool Pixabay MP4s + Pixabay Photos + Wikimedia Commons photos
-         head-to-head and rank pixels against the story journalism (never echoing b_query).
-      3. Enforce episode-wide deduplication via shared `episode_seen_urls`.
+    Gather candidates strictly within the requested provenance tier:
+      - tier=2: Wikimedia (location-scoped), NASA, Openverse, Pixabay Video, Coverr
+      - tier=3: Pixabay Photos fallback
+    Scores using SigLIP 2 + offline TF-IDF metadata + location specificity + Visual MMR.
+    """
+    if tier == 3:
+        pool_cands = _collect_pixabay_photo_candidates(query, pixabay_key, seen_urls)
+    else:
+        wiki_query = f"{location} {query}".strip() if location else query
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            f_wiki = pool.submit(_collect_wikimedia_candidates, wiki_query, seen_urls, bool(location))
+            f_nasa = pool.submit(_collect_nasa_candidates, query, seen_urls, location)
+            f_ov = pool.submit(_collect_openverse_candidates, query, seen_urls, location)
+            f_pv = pool.submit(_collect_pixabay_candidates, query, pixabay_key, seen_urls)
+            f_cov = pool.submit(_collect_coverr_candidates, query, seen_urls, location)
+            wiki_cands = f_wiki.result()
+            if not wiki_cands and location:
+                wiki_cands = _collect_wikimedia_candidates(query, seen_urls, False)
+            pool_cands = wiki_cands + f_nasa.result() + f_ov.result() + f_pv.result() + f_cov.result()
+
+    return _score_and_rank_candidates(
+        pool_cands,
+        positive_prompt=clip_prompt,
+        exclude_urls=seen_urls,
+        max_items=1,
+        location=location,
+        story_text=story_text,
+        selected_embs=selected_embs,
+    )
+
+
+def enrich_story_images(stories: list[dict], verify_assets: bool = True) -> list[list[str]]:
+    """
+    Build a pre-verified 3-beat visual set per story via strict 3-tier waterfall:
+      Tier 1: Primary journalism (og:image / sister outlets, >= 600px, >= TIER1_MIN_VISUAL_SCORE).
+      Tier 2: Documentary archives & motion clips (Wikimedia, NASA, Openverse, Pixabay Video, Coverr).
+      Tier 3: Stock photo fallback (Pixabay Photos) only if Tiers 1 & 2 yield < 3 beats.
+    Applies intra-story Visual MMR and locks 3 verified slots (reusing a verified asset
+    from the same story if all tiers fall short of 3 distinct assets).
     """
     pixabay_key = os.getenv("PIXABAY_API_KEY", "").strip()
     episode_seen_urls: set[str] = set()
@@ -535,17 +1134,17 @@ def enrich_story_images(stories: list[dict]) -> list[list[str]]:
     for story in stories:
         headline = (story.get("headline") or story.get("title") or "").strip()
         location = (story.get("location") or "").strip()
-        vo_sents = _split_vo_sentences(story.get("vo_text") or "")
-        beat_queries = _normalize_beat_queries(story)
-        story["broll_queries"] = beat_queries
+        story_text = f"{headline}. {story.get('vo_text') or story.get('narration') or ''}".strip()
+        beats = _extract_visual_beats(story)
+        story["visual_beats"] = beats
+        story["broll_queries"] = [b["search_query"] for b in beats]
 
         raw_article_imgs = list(story.get("image_urls") or [])
         if story.get("image_url") and story["image_url"] not in raw_article_imgs:
             raw_article_imgs.insert(0, story["image_url"])
 
-        # Top up strictly from the story's own URL or its clustered same-event alternates
         if len(raw_article_imgs) < 3:
-            urls_to_check = [story.get("url")] + [
+            urls_to_check = [story.get("canonical_url") or story.get("url")] + [
                 a.get("url") for a in (story.get("alternate_sources") or [])[:2]
             ]
             for u_check in urls_to_check:
@@ -558,32 +1157,65 @@ def enrich_story_images(stories: list[dict]) -> list[list[str]]:
                     if len(raw_article_imgs) >= 3:
                         break
 
-        # Rank scraped article images with CLIP so lead editorial photo comes first
-        imgs = _rank_candidates_with_clip(
-            [(u, u) for u in raw_article_imgs],
-            positive_prompt=f"News photograph of {headline}",
+        # Tier 1: Validate & score lead journalism images against Beat 1 scene_description
+        tier1_cands = [
+            MediaCandidate(url=u, thumb_url=u, source_tier=1, source_name="primary_article", media_type="image", title=headline)
+            for u in raw_article_imgs
+        ]
+        selected_cands: list[MediaCandidate] = []
+        selected_embs: list[np.ndarray] = []
+
+        t1_ranked = _score_and_rank_candidates(
+            tier1_cands,
+            positive_prompt=beats[0]["scene_description"],
             exclude_urls=episode_seen_urls,
-            max_items=min(3, len(raw_article_imgs)),
+            max_items=3,
+            min_score=TIER1_MIN_VISUAL_SCORE,
+            location=location,
+            story_text=story_text,
+            require_still_dims=True,
         )
-        episode_seen_urls.update(imgs)
+        for cand, emb in t1_ranked:
+            if len(selected_cands) >= 3:
+                break
+            if verify_assets and not _verify_media_asset(cand):
+                continue
+            selected_cands.append(cand)
+            episode_seen_urls.add(cand.url)
+            if emb is not None:
+                selected_embs.append(emb)
+
         fallback_q = _fallback_beat_queries(headline)[0]
+        # Tier 2 then Tier 3 for remaining beats (including Beat 1 if Tier 1 degraded)
+        for tier in (2, 3):
+            for beat_idx in range(len(selected_cands), 3):
+                b_query = beats[beat_idx]["search_query"]
+                scene_desc = beats[beat_idx]["scene_description"]
+                picked = _pool_and_rank_beat(
+                    b_query, pixabay_key, scene_desc, episode_seen_urls,
+                    location=location, story_text=story_text, selected_embs=selected_embs, tier=tier,
+                )
+                if not picked and fallback_q != b_query:
+                    picked = _pool_and_rank_beat(
+                        fallback_q, pixabay_key, scene_desc, episode_seen_urls,
+                        location=location, story_text=story_text, selected_embs=selected_embs, tier=tier,
+                    )
+                for cand, emb in picked:
+                    if cand.url in episode_seen_urls:
+                        continue
+                    if verify_assets and not _verify_media_asset(cand):
+                        continue
+                    selected_cands.append(cand)
+                    episode_seen_urls.add(cand.url)
+                    if emb is not None:
+                        selected_embs.append(emb)
 
-        # Fill remaining slots beat-by-beat so each ~6s cut advances with the narration
-        for beat_idx in range(len(imgs), 3):
-            b_query = beat_queries[beat_idx]
-            b_sent = vo_sents[min(beat_idx, len(vo_sents) - 1)] if vo_sents else headline
-            clip_prompt = f"Documentary news photojournalism: {headline}. {b_sent}"
-
-            picked = _pool_and_rank_beat(b_query, pixabay_key, clip_prompt, episode_seen_urls, location=location)
-            if not picked and fallback_q != b_query:
-                picked = _pool_and_rank_beat(fallback_q, pixabay_key, clip_prompt, episode_seen_urls, location=location)
-
-            for u in picked:
-                if u not in episode_seen_urls:
-                    imgs.append(u)
-                    episode_seen_urls.add(u)
-
-        all_images.append(imgs[:3])
+        urls = [c.url for c in selected_cands[:3]]
+        story["distinct_visual_count"] = len(set(urls))
+        if urls:
+            while len(urls) < 3:
+                urls.append(urls[0])  # explicit verified reuse if all 3 tiers fall short
+        all_images.append(urls)
 
     return all_images
 
@@ -669,7 +1301,11 @@ def _synthesize_script_json(client: genai.Client, prompt: str) -> tuple[dict, li
             time.sleep(5)
 
     last_err: Exception | None = None
-    cfg = types.GenerateContentConfig(temperature=0.25, response_mime_type="application/json")
+    cfg = types.GenerateContentConfig(
+        temperature=0.25,
+        response_mime_type="application/json",
+        response_schema=SCRIPT_RESPONSE_SCHEMA,
+    )
     for model_name in (GEMINI_MODEL, "gemini-3.5-flash-lite"):
         for attempt in range(2):
             if attempt > 0 or model_name != GEMINI_MODEL:
@@ -704,6 +1340,7 @@ def write_script():
         sys.exit(1)
     if len(stories) > 5:
         stories = stories[:5]
+    stories = order_stories_for_lead_immediacy(stories)
 
     broader_headlines = []
     if CANDIDATES_FILE.exists():
@@ -725,18 +1362,37 @@ def write_script():
     ai_stories = data.get("stories", [])
     for idx, orig in enumerate(stories):
         if idx < len(ai_stories):
-            if ai_stories[idx].get("headline"):
-                orig["headline"] = ai_stories[idx]["headline"]
-            if ai_stories[idx].get("vo_text"):
-                orig["vo_text"] = ai_stories[idx]["vo_text"]
-            if ai_stories[idx].get("broll_queries"):
-                orig["broll_queries"] = ai_stories[idx]["broll_queries"]
-            elif ai_stories[idx].get("broll_query"):
-                orig["broll_query"] = ai_stories[idx]["broll_query"]
-            orig["location"] = str(ai_stories[idx].get("location") or "").strip()
+            ai_item = ai_stories[idx]
+            if ai_item.get("headline"):
+                orig["headline"] = ai_item["headline"]
+            source_quote = str(ai_item.get("source_quote") or "").strip()
+            if source_quote:
+                orig["source_quote"] = source_quote
+                article_text = orig.get("content") or orig.get("summary") or ""
+                ok, overlap = check_source_quote_overlap(source_quote, article_text)
+                if not ok:
+                    logger.warning(
+                        f"Story {idx + 1} source_quote overlap low ({overlap:.2f}); verify at Gate 2."
+                    )
+            narration = str(ai_item.get("narration") or ai_item.get("vo_text") or "").strip()
+            if narration:
+                orig["vo_text"] = narration
+                orig["narration"] = narration
+            if ai_item.get("visual_beats"):
+                orig["visual_beats"] = ai_item["visual_beats"]
+                orig["broll_queries"] = [
+                    str(b.get("search_query") or "").strip()
+                    for b in ai_item["visual_beats"]
+                    if isinstance(b, dict) and b.get("search_query")
+                ]
+            elif ai_item.get("broll_queries"):
+                orig["broll_queries"] = ai_item["broll_queries"]
+            elif ai_item.get("broll_query"):
+                orig["broll_query"] = ai_item["broll_query"]
+            orig["location"] = str(ai_item.get("location") or "").strip()
 
-    logger.info("🖼️  Collecting & CLIP-ranking 3-beat visual sets for story slideshows...")
-    story_images = enrich_story_images(stories)
+    logger.info("🖼️  Collecting & SigLIP-2-ranking pre-verified 3-beat visual sets...")
+    story_images = enrich_story_images(stories, verify_assets=True)
     key_stat = data.get("key_stat", {})
     logger.info("🌡️  Fetching live NOAA / NSIDC climate telemetry...")
     co2_ppm = fetch_live_mauna_loa_co2()
@@ -773,30 +1429,44 @@ def write_script():
         orig = stories[idx]
         ai_item = ai_stories[idx] if idx < len(ai_stories) else {}
         headline = (ai_item.get("headline") or orig.get("title", "")).strip()
-        vo_text = (ai_item.get("vo_text") or orig.get("lead_summary") or orig.get("one_line_pitch", "")).strip()
+        source_quote = re.sub(r"\s+", " ", str(orig.get("source_quote") or ai_item.get("source_quote") or "")).strip()
+        vo_text = (
+            orig.get("vo_text")
+            or ai_item.get("narration")
+            or ai_item.get("vo_text")
+            or orig.get("lead_summary")
+            or orig.get("one_line_pitch", "")
+        ).strip()
         src_name = orig.get("source_name", "Unknown")
-        t_start, t_end = time_slots[idx]
+        t_start, t_end = time_slots[idx] if idx < len(time_slots) else ("0:00", "0:20")
 
         broll_qs = orig.get("broll_queries") or []
         broll_display = " · ".join(broll_qs)
+        distinct_vis = int(orig.get("distinct_visual_count", len(set(story_images[idx]))))
         md_lines.extend([
             f"## [{t_start} - {t_end}] Story {idx + 1}: {headline}",
-            f"*Source: {src_name}  |  Visuals: {len(story_images[idx])}"
+            f"*Source: {src_name}  |  Visuals: {distinct_vis}"
             + (f"  |  B-Roll: {broll_display}*" if broll_display else "*"),
-            "",
-            vo_text,
-            "",
         ])
+        if source_quote:
+            md_lines.append(f'> 📄 "{source_quote}"')
+        md_lines.extend(["", vo_text, ""])
 
         story_entry = {
             "index": idx + 1,
             "headline": headline,
             "source_name": src_name,
+            "source_quote": source_quote,
+            "narration": vo_text,
             "vo_text": vo_text,
+            "visual_beats": orig.get("visual_beats") or [],
             "broll_queries": broll_qs,
+            "distinct_visual_count": distinct_vis,
             "image_urls": story_images[idx],
-            "url": orig.get("url", ""),
+            "url": orig.get("canonical_url") or orig.get("url", ""),
         }
+        if orig.get("published_at_utc"):
+            story_entry["published_at_utc"] = orig["published_at_utc"]
         if orig.get("location"):
             story_entry["location"] = orig["location"]
         enriched_stories.append(story_entry)
@@ -814,8 +1484,13 @@ def write_script():
 
     SCRIPT_FILE.write_text("\n".join(md_lines), encoding="utf-8")
 
+    raw_ep_title = str(data.get("episode_title") or "").strip()
+    if not raw_ep_title and enriched_stories:
+        raw_ep_title = enriched_stories[0]["headline"]
+
     meta = {
         "generated_at": today_ist.isoformat(),
+        "episode_title": raw_ep_title,
         "stories": enriched_stories,
         "key_stat": {
             "number": stat_num,

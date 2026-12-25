@@ -19,6 +19,7 @@ Usage:
 import argparse
 import json
 import logging
+import os
 import re
 import subprocess
 import sys
@@ -50,6 +51,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 IST = ZoneInfo("Asia/Kolkata")
+INTRO_DURATION_SEC = float(os.environ.get("INTRO_DURATION_SEC", "1.8"))
 AUDIO_DIR = Path("assets/audio")
 IMAGE_DIR = Path("assets/images")
 BRANDING_DIR = Path("assets/branding")
@@ -196,14 +198,15 @@ def encode_frames_with_audio(
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
 
 
-def render_dynamic_intro(out_mp4: Path) -> float:
+def render_dynamic_intro(out_mp4: Path, intro_duration_sec: float | None = None) -> float:
     intro_audio = BRANDING_DIR / "intro_audio.wav"
     ripple_mats = sorted((BRANDING_DIR / "ripple_cycle").glob("ripple_*.png"))
     if not intro_audio.exists() or not ripple_mats:
         logger.error("Cached branding intro assets missing. Run build_branding.py first.")
         sys.exit(1)
 
-    duration = get_audio_duration(intro_audio)
+    target_dur = INTRO_DURATION_SEC if intro_duration_sec is None else float(intro_duration_sec)
+    duration = max(0.5, target_dur)
     total_frames = max(1, int(round(duration * FPS)))
     date_label = datetime.now(IST).strftime("%A · %d %b %Y")
     escher_art = Image.open(ESCHER_PATH).convert("RGB")
@@ -267,12 +270,27 @@ def render_story_switchover(
     return duration
 
 
-def _extract_video_frames(mp4_path: Path, out_dir: Path, max_sec: float = 7.0) -> list[Image.Image]:
-    """Decode up to max_sec of an MP4 B-roll clip at FPS into fitted INNER_W x INNER_H frames."""
+def _extract_video_frames(
+    mp4_path: Path,
+    out_dir: Path,
+    max_sec: float = 7.0,
+    target_size: tuple[int, int] = (INNER_W, INNER_H),
+) -> list[Image.Image]:
+    """
+    Decode exactly max_sec of an MP4 B-roll clip at FPS:
+      - strips source audio (-an)
+      - smoothly loops shorter clips (-stream_loop -1)
+      - scales and center-crops to target_size
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
+    tw, th = target_size
     cmd = [
-        "ffmpeg", "-y", "-t", f"{max_sec:.2f}", "-i", str(mp4_path),
-        "-vf", f"fps={FPS},scale={INNER_W}:{INNER_H}:force_original_aspect_ratio=increase,crop={INNER_W}:{INNER_H}",
+        "ffmpeg", "-y",
+        "-stream_loop", "-1",
+        "-i", str(mp4_path),
+        "-t", f"{max_sec:.2f}",
+        "-an",
+        "-vf", f"fps={FPS},scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th}",
         "-q:v", "3", str(out_dir / "v_%04d.jpg"),
     ]
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
@@ -310,9 +328,10 @@ def render_story_segment(
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         media_slots: list[tuple[str, object]] = []
+        beat_dur = duration / max(1, len(image_paths))
         for slot_i, p in enumerate(image_paths):
             if p.suffix.lower() in (".mp4", ".mov", ".webm"):
-                v_frames = _extract_video_frames(p, tmp_dir / f"vslot_{slot_i}")
+                v_frames = _extract_video_frames(p, tmp_dir / f"vslot_{slot_i}", max_sec=beat_dur)
                 if v_frames:
                     media_slots.append(("video", v_frames))
             else:
@@ -424,18 +443,22 @@ def build_final_video(cold_open: bool = False):
     total_duration = 0.0
 
     # 1. Start Banner (2A) — skipped completely when `--cold-open` is active
+    intro_dur = 0.0
     if cold_open:
         logger.info("⚡ Cold-open mode active: skipping Start Banner so Story 1 opens at 0:00.")
     else:
         intro_clip = OUTPUT_DIR / "temp_00_intro.mp4"
-        logger.info("🎬 Rendering Start Banner (2A)...")
-        total_duration += render_dynamic_intro(intro_clip)
+        logger.info(f"🎬 Rendering Start Banner (2A, {INTRO_DURATION_SEC:.2f}s)...")
+        intro_dur = render_dynamic_intro(intro_clip)
+        total_duration += intro_dur
         clips.append(intro_clip)
 
-    # 2. Five Stories + 4 Switchovers strictly between stories
+    # 2. Stories + Switchovers strictly between stories
     total_stories = len(manifest)
     prog_start = 0.0 if cold_open else 0.05
     prog_span = 0.90 if cold_open else 0.85
+    story_durations: list[float] = []
+    switchover_dur = 0.0
 
     for idx, seg in enumerate(manifest):
         s_num = idx + 1
@@ -450,7 +473,7 @@ def build_final_video(cold_open: bool = False):
         if idx > 0:
             sw_clip = OUTPUT_DIR / f"temp_sw_{s_num:02d}.mp4"
             logger.info(f"💧 Rendering 3A Switchover → Story {s_num}...")
-            total_duration += render_story_switchover(
+            sw_d = render_story_switchover(
                 incoming_idx=s_num,
                 total_stories=total_stories,
                 incoming_source=source_name,
@@ -458,6 +481,8 @@ def build_final_video(cold_open: bool = False):
                 progress_frac=prog_start + prog_span * (idx / total_stories),
                 out_mp4=sw_clip,
             )
+            switchover_dur = sw_d
+            total_duration += sw_d
             clips.append(sw_clip)
 
         # Gather up to 3 valid visuals (images or MP4 B-roll) for this story
@@ -502,7 +527,7 @@ def build_final_video(cold_open: bool = False):
 
         story_clip = OUTPUT_DIR / f"temp_story_{s_num:02d}.mp4"
         logger.info(f"📰 Rendering Story {s_num}/{total_stories} ({len(story_img_paths)} visual(s)): {headline[:45]}...")
-        total_duration += render_story_segment(
+        seg_dur = render_story_segment(
             story_idx=s_num,
             total_stories=total_stories,
             source_name=source_name,
@@ -514,6 +539,8 @@ def build_final_video(cold_open: bool = False):
             span_progress=prog_span / total_stories,
             out_mp4=story_clip,
         )
+        story_durations.append(round(seg_dur, 3))
+        total_duration += seg_dur
         clips.append(story_clip)
 
     # 3. Closing Climate Vitals Banner (4B Hybrid)
@@ -548,7 +575,10 @@ def build_final_video(cold_open: bool = False):
         json.dumps(
             {
                 "cold_open": cold_open,
-                "thumb_offset_ms": 1000 if cold_open else 6000,
+                "thumb_offset_ms": 1000 if cold_open else 2000,
+                "intro_duration_sec": round(intro_dur, 3),
+                "switchover_duration_sec": round(switchover_dur, 3),
+                "story_durations_sec": story_durations,
                 "duration_sec": round(final_dur, 2),
                 "rendered_at": datetime.now(IST).isoformat(),
             },

@@ -33,7 +33,11 @@ import requests
 from dotenv import load_dotenv
 
 from r2_sync import cleanup_daily, upload_file_to_r2
-from scraper import canonicalize_url, load_seen_urls, save_seen_urls
+from scraper import canonicalize_url, clean_publisher_name, is_wrapper_url, load_seen_urls, save_seen_urls
+
+MAX_YOUTUBE_TITLE_CHARS = 70
+INTRO_DURATION_SEC = float(os.environ.get("INTRO_DURATION_SEC", "1.8"))
+STORY_BOUNDARY_PAUSE_MS = int(os.environ.get("STORY_BOUNDARY_PAUSE_MS", "400"))
 
 logging.basicConfig(
     level=logging.INFO,
@@ -220,8 +224,86 @@ def _run_platform_step(label: str, key: str, fn, receipt: dict) -> None:
     _save_publish_receipt(receipt)
 
 
-def build_metadata(meta_path: Path = META_FILE, video_path: Path = VIDEO_FILE) -> dict:
-    """Build YouTube/Reels title, description (with sources & Pixabay credit), and tags."""
+def format_youtube_title(meta: dict, date_str: str | None = None, max_chars: int = MAX_YOUTUBE_TITLE_CHARS) -> str:
+    """
+    Build hook-first YouTube title: `Headline | DD Mon` (<= 70 chars).
+    Drops brand prefix and `#Shorts` suffix; falls back to Story 1 headline.
+    """
+    stamp = date_str or now_ist().strftime("%d %b")
+    suffix = f" | {stamp}"
+    stories = meta.get("stories") or []
+    raw_hook = str(meta.get("episode_title") or "").strip()
+    if not raw_hook:
+        raw_hook = str(stories[0].get("headline", "")).strip() if stories else "Daily Climate Briefing"
+    # Strip accidental trailing #Shorts or brand prefix if emitted by an older draft
+    raw_hook = raw_hook.replace("#Shorts", "").replace("#shorts", "").strip()
+    if raw_hook.lower().startswith("the puddle times"):
+        parts = raw_hook.split("|", 1)
+        if len(parts) == 2 and parts[1].strip():
+            raw_hook = parts[1].strip()
+    budget = max(12, max_chars - len(suffix))
+    if len(raw_hook) > budget:
+        trimmed = raw_hook[:budget].rsplit(" ", 1)[0].rstrip(" ,;:-|")
+        raw_hook = trimmed or raw_hook[:budget].rstrip()
+    return f"{raw_hook}{suffix}"
+
+
+def _format_mm_ss(seconds: float) -> str:
+    whole = max(0, int(round(seconds)))
+    return f"{whole // 60}:{whole % 60:02d}"
+
+
+def build_chapter_lines(
+    stories: list[dict],
+    intro_duration_sec: float | None = None,
+    story_durations_sec: list[float] | None = None,
+    switchover_duration_sec: float = 0.0,
+    boundary_pause_ms: int | None = None,
+    default_story_sec: float = 18.0,
+) -> list[str]:
+    """Compute clickable M:SS YouTube chapter lines starting at 0:00 (Intro)."""
+    intro_sec = INTRO_DURATION_SEC if intro_duration_sec is None else max(0.0, float(intro_duration_sec))
+    pause_sec = (STORY_BOUNDARY_PAUSE_MS if boundary_pause_ms is None else max(0, int(boundary_pause_ms))) / 1000.0
+    lines = ["0:00 Intro"]
+    cursor = intro_sec
+    for idx, story in enumerate(stories):
+        if idx > 0:
+            cursor += max(0.0, float(switchover_duration_sec))
+        hl = str(story.get("headline") or f"Story {idx + 1}").strip()
+        lines.append(f"{_format_mm_ss(cursor)} {hl}")
+        dur = (
+            float(story_durations_sec[idx])
+            if story_durations_sec and idx < len(story_durations_sec)
+            else default_story_sec
+        )
+        cursor += max(0.0, dur) + pause_sec
+    return lines
+
+
+def _load_render_timing(render_meta_path: Path = RENDER_META_FILE) -> tuple[float, list[float] | None, float]:
+    intro_sec = float(os.environ.get("INTRO_DURATION_SEC", str(INTRO_DURATION_SEC)))
+    story_durs: list[float] | None = None
+    sw_sec = 0.0
+    if render_meta_path.exists():
+        try:
+            rm = json.loads(render_meta_path.read_text(encoding="utf-8"))
+            if "intro_duration_sec" in rm:
+                intro_sec = float(rm["intro_duration_sec"])
+            if isinstance(rm.get("story_durations_sec"), list):
+                story_durs = [float(x) for x in rm["story_durations_sec"]]
+            if "switchover_duration_sec" in rm:
+                sw_sec = float(rm["switchover_duration_sec"])
+        except Exception:
+            pass
+    return intro_sec, story_durs, sw_sec
+
+
+def build_metadata(
+    meta_path: Path = META_FILE,
+    video_path: Path = VIDEO_FILE,
+    render_meta_path: Path = RENDER_META_FILE,
+) -> dict:
+    """Build hook-first YouTube title, structured description with chapters & canonical citations, and tags."""
     if not video_path.exists():
         logger.error(f"Video not found: {video_path}. Run build_video.py first.")
         sys.exit(1)
@@ -236,28 +318,33 @@ def build_metadata(meta_path: Path = META_FILE, video_path: Path = VIDEO_FILE) -
     baselines = meta.get("baselines", {})
 
     date_str = now_ist().strftime("%d %b")
-    lead_hl = stories[0]["headline"] if stories else "Daily Climate Digest"
-    prefix = f"The Puddle Times · {date_str} | "
-    max_body = 72 - len(" #Shorts")
-    raw_title = f"{prefix}{lead_hl}"
-    if len(raw_title) > max_body:
-        trimmed = raw_title[:max_body].rsplit(" ", 1)[0].rstrip(" ,;:-|")
-        raw_title = f"{trimmed}..."
-    title = f"{raw_title} #Shorts"
+    title = format_youtube_title(meta, date_str=date_str)
+    intro_sec, story_durs, sw_sec = _load_render_timing(render_meta_path)
+    chapters = build_chapter_lines(
+        stories,
+        intro_duration_sec=intro_sec,
+        story_durations_sec=story_durs,
+        switchover_duration_sec=sw_sec,
+    )
 
     desc_lines = [
-        "The Puddle Times — Same sky in every puddle.",
-        "120-second daily climate, ecology & frontline news digest.",
+        "Today's 2-minute global climate briefing from The Puddle Times.",
         "",
-        "TODAY'S STORIES:",
+        "CHAPTERS:",
+        *chapters,
+        "",
+        "SOURCES:",
     ]
     for s in stories:
-        src = s.get("source_name", "Source")
-        hl = s.get("headline", "")
-        url = canonicalize_url(s.get("url", ""))
-        desc_lines.append(f"{s.get('index', '-')}. {hl} ({src})")
-        if url:
-            desc_lines.append(f"   {url}")
+        raw_url = str(s.get("canonical_url") or s.get("url") or "").strip()
+        clean_url = canonicalize_url(raw_url) if raw_url else ""
+        if is_wrapper_url(clean_url):
+            clean_url = ""
+        src = clean_publisher_name(str(s.get("source_name") or ""), clean_url)
+        if clean_url:
+            desc_lines.append(f"• {src} — {clean_url}")
+        else:
+            desc_lines.append(f"• {src}")
 
     if key_stat:
         desc_lines.extend([
@@ -279,7 +366,7 @@ def build_metadata(meta_path: Path = META_FILE, video_path: Path = VIDEO_FILE) -
         "Visual motif: Inspired by M.C. Escher's \"Puddle\" (1952)",
         "Voice: Nika (AI-assisted narration). Grounded in cited primary reporting.",
         "",
-        "#ThePuddleTimes #ClimateNews #Ecology #Environment #Shorts",
+        "#ClimateNews #Environment #ClimateScience #DailyBriefing",
     ])
 
     ig_caption = (
@@ -298,9 +385,9 @@ def build_metadata(meta_path: Path = META_FILE, video_path: Path = VIDEO_FILE) -
         "description": "\n".join(desc_lines),
         "ig_caption": ig_caption,
         "fb_caption": fb_caption,
-        "tags": ["The Puddle Times", "Climate News", "Ecology", "Daily News", "Environment", "Shorts"],
+        "tags": ["The Puddle Times", "Climate News", "Ecology", "Daily News", "Environment"],
         "duration": duration,
-        "thumb_offset_ms": _resolve_thumb_offset_ms(),
+        "thumb_offset_ms": _resolve_thumb_offset_ms(render_meta_path),
     }
 
 

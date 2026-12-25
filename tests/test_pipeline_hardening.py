@@ -106,13 +106,17 @@ class TestPipelineHardening(unittest.TestCase):
 
 
     def test_clip_floor_rejects_low_scoring_pixabay_and_falls_through_to_wikimedia(self):
+        import numpy as np
         from PIL import Image
-        dummy_img = Image.new("RGB", (200, 150), (100, 120, 140))
+        dummy_img = Image.new("RGB", (800, 600), (100, 120, 140))
 
-        # Direct floor filtering check
+        # Direct floor filtering check (SigLIP 2, MIN_CLIP_SCORE = 0.08)
         with (
             patch("research_script._download_thumb", return_value=dummy_img),
-            patch("research_script.score_images_with_clip", return_value=[0.08, 0.21, 0.11]),
+            patch(
+                "research_script.score_images_with_siglip",
+                return_value=([0.04, 0.21, 0.05], np.eye(3, dtype=np.float32)),
+            ),
         ):
             kept = research_script._rank_candidates_with_clip(
                 [
@@ -120,13 +124,13 @@ class TestPipelineHardening(unittest.TestCase):
                     ("https://cdn.example.com/peatland_bog.mp4", "https://cdn.example.com/t2.jpg"),
                     ("https://cdn.example.com/neon_rain.mp4", "https://cdn.example.com/t3.jpg"),
                 ],
-                positive_prompt="Documentary news footage of carbon sink",
+                positive_prompt="Peatland wetland bog landscape",
                 exclude_urls=set(),
                 max_items=2,
             )
             self.assertEqual(kept, ["https://cdn.example.com/peatland_bog.mp4"])
 
-        # End-to-end Pixabay (< 0.13) -> Wikimedia (>= 0.13) fallthrough check
+        # End-to-end Pixabay (< floor) -> Wikimedia (>= floor) fallthrough check
         story = {
             "title": "Peatland Carbon Sink Collapse Accelerates",
             "headline": "Peatland Carbon Sink Collapse Accelerates",
@@ -142,7 +146,7 @@ class TestPipelineHardening(unittest.TestCase):
         wiki_json = {
             "query": {
                 "pages": {
-                    "1": {"imageinfo": [{"mime": "image/jpeg", "width": 1200, "height": 800, "thumburl": "https://wiki.example/peatland.jpg"}]}
+                    "1": {"title": "File:Peatland.jpg", "imageinfo": [{"mime": "image/jpeg", "width": 1200, "height": 800, "thumburl": "https://wiki.example/peatland.jpg"}]}
                 }
             }
         }
@@ -154,36 +158,38 @@ class TestPipelineHardening(unittest.TestCase):
                 resp.json.return_value = pix_json
             elif "wikimedia.org" in url:
                 resp.json.return_value = wiki_json
+            else:
+                resp.json.return_value = {}
             return resp
 
-        # Head-to-head pooled scoring: Pixabay (0.07 < 0.13) vs Wikimedia (0.22 >= 0.13)
-        score_seq = [[0.07, 0.22], [0.06], [0.06], [0.05], [0.05]]
+        def fake_siglip(imgs, positive_prompt=""):
+            if len(imgs) == 2:
+                return [0.22, 0.04], np.eye(2, dtype=np.float32)
+            return [0.03] * len(imgs), np.eye(max(1, len(imgs)), dtype=np.float32)[: len(imgs)]
+
         with (
             patch.dict("os.environ", {"PIXABAY_API_KEY": "fake_key"}),
             patch("research_script.requests.get", side_effect=fake_get),
             patch("research_script._download_thumb", return_value=dummy_img),
-            patch("research_script.score_images_with_clip", side_effect=score_seq),
+            patch("research_script.score_images_with_siglip", side_effect=fake_siglip),
+            patch("research_script._verify_media_asset", return_value=True),
         ):
-            enriched = research_script.enrich_story_images([story])
-            self.assertEqual(enriched[0], ["https://wiki.example/peatland.jpg"])
+            enriched = research_script.enrich_story_images([story], verify_assets=True)
+            self.assertEqual(enriched[0], ["https://wiki.example/peatland.jpg"] * 3)
 
     def test_score_images_with_clip_applies_negative_prompt_weight(self):
-        from unittest.mock import MagicMock
         import numpy as np
         from PIL import Image
         import text_embedder
 
-        fake_model = MagicMock()
-        # 2 image embeddings + 2 prompt embeddings (pos, neg)
-        fake_model.encode.side_effect = [
-            np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32),
-            np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32),
-        ]
         imgs = [Image.new("RGB", (64, 64)), Image.new("RGB", (64, 64))]
-        with patch("text_embedder.get_clip_embedder", return_value=fake_model):
-            scores = text_embedder.score_images_with_clip(imgs, "flooded street", "neon cyberpunk", neg_weight=0.35)
+        with (
+            patch("text_embedder.encode_images_with_siglip", return_value=np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)),
+            patch("text_embedder.encode_text_with_siglip", return_value=np.array([[1.0, 0.0]], dtype=np.float32)),
+        ):
+            scores = text_embedder.score_images_with_clip(imgs, "flooded street")
         self.assertAlmostEqual(scores[0], 1.0, places=4)
-        self.assertAlmostEqual(scores[1], -0.35, places=4)
+        self.assertAlmostEqual(scores[1], 0.0, places=4)
         self.assertEqual(text_embedder.score_images_with_clip([], "flooded street"), [])
 
     def test_publish_receipt_and_thumb_offset_helpers(self):
@@ -416,6 +422,7 @@ class TestPipelineHardening(unittest.TestCase):
                 self.assertTrue((audio_dir / "story_01.sha256").exists())
 
     def test_enrich_story_images_scrapes_article_and_ranks_with_clip(self):
+        import numpy as np
         from PIL import Image
         import research_script
 
@@ -425,15 +432,31 @@ class TestPipelineHardening(unittest.TestCase):
             "broll_queries": ["glacier ice", "ocean wave", "polar coast"],
             "vo_text": "Glacier melt speeds up. Sea levels rise. Coastal towns adapt.",
         }
-        dummy_img = Image.new("RGB", (200, 150))
+        dummy_img = Image.new("RGB", (800, 600))
+        wiki_cand = research_script.MediaCandidate(
+            url="https://wiki.example/c.jpg",
+            thumb_url="https://wiki.example/c.jpg",
+            source_tier=2,
+            source_name="wikimedia",
+            media_type="image",
+        )
         with (
             patch.dict("os.environ", {"PIXABAY_API_KEY": ""}),
             patch("research_script.fetch_article_data", return_value=(story["url"], "text", ["https://img.example/a.jpg", "https://img.example/b.jpg"], None)),
             patch("research_script._download_thumb", return_value=dummy_img),
-            patch("research_script.score_images_with_clip", side_effect=[[0.18, 0.25], [0.22]]),
-            patch("research_script._collect_wikimedia_candidates", return_value=[("https://wiki.example/c.jpg", "https://wiki.example/c.jpg")]),
+            patch(
+                "research_script.score_images_with_siglip",
+                side_effect=[
+                    ([0.18, 0.25], np.eye(2, dtype=np.float32)),
+                    ([0.22], np.array([[1.0, 0.0]], dtype=np.float32)),
+                ],
+            ),
+            patch("research_script._collect_wikimedia_candidates", return_value=[wiki_cand]),
+            patch("research_script._collect_nasa_candidates", return_value=[]),
+            patch("research_script._collect_openverse_candidates", return_value=[]),
+            patch("research_script._verify_media_asset", return_value=True),
         ):
-            enriched = research_script.enrich_story_images([story])
+            enriched = research_script.enrich_story_images([story], verify_assets=True)
         self.assertEqual(
             enriched[0],
             ["https://img.example/b.jpg", "https://img.example/a.jpg", "https://wiki.example/c.jpg"],
@@ -485,7 +508,7 @@ class TestPipelineHardening(unittest.TestCase):
         }
         with (
             patch("research_script.requests.get", return_value=pix_resp),
-            patch("research_script._rank_candidates_with_clip", side_effect=lambda cands, *a, **kw: [c[0] for c in cands][:1]) as mock_rank,
+            patch("research_script._rank_candidates_with_clip", side_effect=lambda cands, *a, **kw: [c.url for c in cands][:1]) as mock_rank,
         ):
             picked = research_script._fetch_pixabay_broll("monsoon rain", "key", "rain street", set())
             self.assertEqual(picked, ["https://cdn.pixabay.com/pot.mp4"])
@@ -506,13 +529,14 @@ class TestPipelineHardening(unittest.TestCase):
         }
         with (
             patch("research_script.requests.get", return_value=wiki_resp),
-            patch("research_script._rank_candidates_with_clip", side_effect=lambda cands, *a, **kw: [c[0] for c in cands]),
+            patch("research_script._rank_candidates_with_clip", side_effect=lambda cands, *a, **kw: [c.url for c in cands]),
         ):
             picked = research_script._fetch_wikimedia_images("flood", "flood", exclude_urls={"https://wiki.example/a_t.jpg"})
             self.assertEqual(picked, ["https://wiki.example/b_t.jpg"])
             self.assertEqual(research_script._fetch_wikimedia_images("", ""), [])
 
     def test_get_clip_embedder_and_private_ip_ssrf_checks(self):
+        from unittest.mock import MagicMock
         import scraper
         import text_embedder
 
@@ -520,14 +544,22 @@ class TestPipelineHardening(unittest.TestCase):
         self.assertFalse(scraper._is_safe_http_url("http://10.0.0.5/a"))
         self.assertFalse(scraper._is_safe_http_url("http://192.168.1.1/a"))
 
-        text_embedder._CLIP_MODEL = None
-        with patch("sentence_transformers.SentenceTransformer", side_effect=[OSError("offline miss"), "FAKE_CLIP"]) as mock_st:
-            m1 = text_embedder.get_clip_embedder()
-            m2 = text_embedder.get_clip_embedder()
-            self.assertEqual(m1, "FAKE_CLIP")
-            self.assertEqual(m2, "FAKE_CLIP")
-            self.assertEqual(mock_st.call_count, 2)
-        text_embedder._CLIP_MODEL = None
+        fake_model = MagicMock()
+        text_embedder._SIGLIP_MODEL = None
+        text_embedder._SIGLIP_PROCESSOR = None
+        with (
+            patch("transformers.AutoProcessor.from_pretrained", side_effect=[OSError("offline miss"), "FAKE_PROC"]) as mock_ap,
+            patch("transformers.AutoModel.from_pretrained", return_value=fake_model),
+        ):
+            m1, p1 = text_embedder.get_clip_embedder()
+            m2, p2 = text_embedder.get_clip_embedder()
+            self.assertIs(m1, fake_model)
+            self.assertIs(m2, fake_model)
+            self.assertEqual(p1, "FAKE_PROC")
+            self.assertEqual(p2, "FAKE_PROC")
+            self.assertEqual(mock_ap.call_count, 2)
+        text_embedder._SIGLIP_MODEL = None
+        text_embedder._SIGLIP_PROCESSOR = None
 
     def test_build_research_prompt_uses_actual_story_count(self):
         import research_script
@@ -541,24 +573,28 @@ class TestPipelineHardening(unittest.TestCase):
         self.assertNotIn("APPROVED 5 STORIES:", prompt)
 
     def test_clip_prompt_decoupled_from_bquery_tiebreaker_and_headline_fallback(self):
+        import numpy as np
         from PIL import Image
         import research_script
 
-        dummy_img = Image.new("RGB", (200, 150))
-        # Near-tie: MP4 (0.20 + 0.012 = 0.212) beats JPG (0.205)
+        dummy_img = Image.new("RGB", (800, 600))
+        # Near-tie with no location advantage: MP4 (0.20 + 0.012 = 0.212) beats JPG (0.205)
         with (
             patch("research_script._download_thumb", return_value=dummy_img),
-            patch("research_script.score_images_with_clip", return_value=[0.205, 0.20]),
+            patch(
+                "research_script.score_images_with_siglip",
+                return_value=([0.205, 0.20], np.eye(2, dtype=np.float32)),
+            ),
         ):
             tie_win = research_script._rank_candidates_with_clip(
                 [("https://wiki.example/a.jpg", "https://wiki.example/a.jpg"), ("https://pix.example/b.mp4", "https://pix.example/b.jpg")],
-                positive_prompt="Documentary news photojournalism: Heatwave",
+                positive_prompt="Heatwave streets in bright midday sun",
                 exclude_urls=set(),
                 max_items=1,
             )
             self.assertEqual(tie_win, ["https://pix.example/b.mp4"])
 
-        # Decoupled prompt (must NOT echo b_query) + headline fallback when beat query returns empty
+        # Decoupled prompt + headline fallback when beat query returns empty
         story = {
             "headline": "Glacier Melt Accelerates In Greenland",
             "vo_text": "Ice loss accelerates. Coastal tides rise. Towns adapt.",
@@ -567,17 +603,19 @@ class TestPipelineHardening(unittest.TestCase):
         }
         seen_prompts = []
 
-        def fake_pool(query, pix_key, clip_prompt, seen_urls, location=""):
+        def fake_pool(query, pix_key, clip_prompt, seen_urls, location="", **kwargs):
             seen_prompts.append((query, clip_prompt))
             if query == "thermometer reading":
                 return []  # Triggers headline fallback!
-            return [f"https://wiki.example/{query.replace(' ', '_')}.jpg"]
+            u = f"https://wiki.example/{query.replace(' ', '_')}.jpg"
+            return [(research_script.MediaCandidate(url=u, thumb_url=u, source_tier=2, source_name="wikimedia"), None)]
 
         with (
             patch.dict("os.environ", {"PIXABAY_API_KEY": "k"}),
             patch("research_script._pool_and_rank_beat", side_effect=fake_pool),
+            patch("research_script._verify_media_asset", return_value=True),
         ):
-            enriched = research_script.enrich_story_images([story])
+            enriched = research_script.enrich_story_images([story], verify_assets=True)
 
         self.assertEqual(len(enriched[0]), 3)
         expected_fallback = research_script._fallback_beat_queries(story["headline"])[0]
@@ -672,49 +710,53 @@ class TestPipelineHardening(unittest.TestCase):
             cands = research_script._collect_pixabay_photo_candidates(
                 "wildfire smoke", "key", {"https://pix.example/photo2.jpg"}
             )
-        self.assertEqual(cands, [("https://pix.example/photo1.jpg", "https://pix.example/p1_s.jpg")])
+        self.assertEqual(len(cands), 1)
+        self.assertEqual(cands[0].url, "https://pix.example/photo1.jpg")
+        self.assertEqual(cands[0].thumb_url, "https://pix.example/p1_s.jpg")
 
-        # 3-way pooling + location-anchored Wikimedia (with fallback to b_query when empty)
+        # Tier 2 pooling + location-anchored Wikimedia (with fallback to b_query when empty)
         wiki_calls = []
 
-        def fake_wiki(q, excl):
+        def fake_wiki(q, excl, location_matched=False):
             wiki_calls.append(q)
             if q == "Amazon Peru wildfire smoke":
                 return []  # triggers fallback to clean b_query
-            return [("https://wiki.example/amazon.jpg", "https://wiki.example/amazon.jpg")]
+            return [research_script.MediaCandidate(url="https://wiki.example/amazon.jpg", thumb_url="https://wiki.example/amazon.jpg", source_tier=2, source_name="wikimedia")]
 
         with (
-            patch("research_script._collect_pixabay_candidates", return_value=[("https://pix.example/v.mp4", "t1")]) as mock_pv,
-            patch("research_script._collect_pixabay_photo_candidates", return_value=[("https://pix.example/p.jpg", "t2")]) as mock_pi,
+            patch("research_script._collect_pixabay_candidates", return_value=[research_script.MediaCandidate(url="https://pix.example/v.mp4", thumb_url="t1", source_tier=2, source_name="pixabay_video", media_type="video")]) as mock_pv,
             patch("research_script._collect_wikimedia_candidates", side_effect=fake_wiki),
-            patch("research_script._rank_candidates_with_clip", side_effect=lambda c, *a, **kw: [c[-1][0]]) as mock_rank,
+            patch("research_script._collect_nasa_candidates", return_value=[]),
+            patch("research_script._collect_openverse_candidates", return_value=[]),
+            patch("research_script._collect_coverr_candidates", return_value=[]),
+            patch("research_script._score_and_rank_candidates", side_effect=lambda c, *a, **kw: [(c[0], None)]) as mock_rank,
         ):
             picked = research_script._pool_and_rank_beat(
-                "wildfire smoke", "key", "Documentary news photojournalism: Fires", set(), location="Amazon Peru"
+                "wildfire smoke", "key", "Smoke rising above rainforest trees", set(), location="Amazon Peru", tier=2
             )
-        self.assertEqual(picked, ["https://wiki.example/amazon.jpg"])
+        self.assertEqual(picked[0][0].url, "https://wiki.example/amazon.jpg")
         mock_pv.assert_called_once_with("wildfire smoke", "key", set())
-        mock_pi.assert_called_once_with("wildfire smoke", "key", set())
         self.assertEqual(wiki_calls, ["Amazon Peru wildfire smoke", "wildfire smoke"])
         pooled = mock_rank.call_args.args[0]
-        self.assertEqual(len(pooled), 3)
+        self.assertEqual(len(pooled), 2)
 
         # Episode-wide deduplication prevents Story 2 from reusing Story 1's visual
         s1 = {"headline": "Story 1", "vo_text": "A. B. C.", "broll_queries": ["q1 a", "q1 b", "q1 c"], "image_urls": []}
         s2 = {"headline": "Story 2", "vo_text": "D. E. F.", "broll_queries": ["q2 a", "q2 b", "q2 c"], "image_urls": []}
 
-        def fake_pool_dedup(q, pk, cp, seen, location=""):
+        def fake_pool_dedup(q, pk, cp, seen, location="", **kwargs):
             for u in ["https://shared.example/1.jpg", "https://unique.example/2.jpg", "https://unique.example/3.jpg",
                       "https://unique.example/4.jpg", "https://unique.example/5.jpg", "https://unique.example/6.jpg"]:
                 if u not in seen:
-                    return [u]
+                    return [(research_script.MediaCandidate(url=u, thumb_url=u, source_tier=2), None)]
             return []
 
         with (
             patch.dict("os.environ", {"PIXABAY_API_KEY": "k"}),
             patch("research_script._pool_and_rank_beat", side_effect=fake_pool_dedup),
+            patch("research_script._verify_media_asset", return_value=True),
         ):
-            res = research_script.enrich_story_images([s1, s2])
+            res = research_script.enrich_story_images([s1, s2], verify_assets=True)
         self.assertEqual(len(set(res[0] + res[1])), 6)
 
     def test_synthesize_script_json_skips_search_by_default_and_falls_back_model(self):

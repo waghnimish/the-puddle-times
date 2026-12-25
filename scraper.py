@@ -9,12 +9,14 @@ ReliefWeb and targeted Google News RSS queries), deduplicates against a rolling
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 import html as html_lib
 import json
 import logging
+import os
 import re
 
 import feedparser
@@ -30,6 +32,16 @@ SEEN_TTL_DAYS = 7
 FETCH_TIMEOUT = 10
 FEED_TIMEOUT = 20
 MAX_WORKERS = 12
+MAX_ARTICLE_AGE_HOURS = float(os.environ.get("MAX_ARTICLE_AGE_HOURS", "72.0"))
+MAX_FUTURE_SKEW_HOURS = 2.0
+
+_WRAPPER_HOSTS = (
+    "news.google.com",
+    "feedproxy.google.com",
+    "feeds.feedburner.com",
+    "rss.cnn.com",
+)
+_WRAPPER_SOURCE_TOKENS = ("google news", "news.google.com", "feedburner", "feedproxy")
 
 # Structural non-story patterns (only unmistakable non-news items)
 _NON_STORY_TITLE_RE = re.compile(
@@ -74,6 +86,210 @@ def canonicalize_url(url: str) -> str:
         urlencode(kept_qs),
         "",
     ))
+
+
+def is_wrapper_url(url: str) -> bool:
+    """Return True for syndication/redirect wrapper URLs such as Google News or FeedBurner."""
+    if not url:
+        return False
+    host = urlparse(url.strip()).netloc.lower()
+    if any(host == wh or host.endswith(f".{wh}") for wh in _WRAPPER_HOSTS):
+        return True
+    return host.endswith(".feedburner.com")
+
+
+def clean_publisher_name(source_name: str, canonical_url: str) -> str:
+    """Return a clean primary publisher label, falling back to canonical domain for wrappers."""
+    cleaned = (source_name or "").strip()
+    low = cleaned.lower()
+    if cleaned and not any(tok in low for tok in _WRAPPER_SOURCE_TOKENS):
+        return cleaned
+    host = urlparse((canonical_url or "").strip()).netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return host or cleaned or "Unknown"
+
+
+def _extract_meta_content(html: str, attr_name: str, attr_value: str) -> Optional[str]:
+    """Extract a <meta> tag's content value regardless of attribute ordering."""
+    val = re.escape(attr_value)
+    patterns = (
+        rf'<meta[^>]+{attr_name}=["\']{val}["\'][^>]+content=["\']([^"\']+)["\']',
+        rf'<meta[^>]+content=["\']([^"\']+)["\'][^>]+{attr_name}=["\']{val}["\']',
+    )
+    for pat in patterns:
+        m = re.search(pat, html, flags=re.IGNORECASE)
+        if m and m.group(1).strip():
+            return html_lib.unescape(m.group(1).strip())
+    return None
+
+
+def _extract_canonical_link(html: str) -> Optional[str]:
+    """Extract <link rel='canonical' href='...'> regardless of attribute ordering."""
+    patterns = (
+        r'<link[^>]+rel=["\']canonical["\'][^>]+href=["\']([^"\']+)["\']',
+        r'<link[^>]+href=["\']([^"\']+)["\'][^>]+rel=["\']canonical["\']',
+    )
+    for pat in patterns:
+        m = re.search(pat, html, flags=re.IGNORECASE)
+        if m and m.group(1).strip():
+            return html_lib.unescape(m.group(1).strip())
+    return None
+
+
+def extract_canonical_url(html: str, resolved_url: str) -> str:
+    """Resolve canonical primary publisher URL from <link rel='canonical'>, og:url, or HTTP URL."""
+    candidates = [
+        _extract_canonical_link(html),
+        _extract_meta_content(html, "property", "og:url"),
+        resolved_url,
+    ]
+    for raw in candidates:
+        if not raw:
+            continue
+        joined = urljoin(resolved_url, raw.strip())
+        if not _is_safe_http_url(joined) or is_wrapper_url(joined):
+            continue
+        return canonicalize_url(joined)
+    return canonicalize_url(resolved_url)
+
+
+def _normalize_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _parse_datetime_utc(raw: str | datetime | None) -> Optional[datetime]:
+    """Parse ISO-8601, RFC-2822, or YYYY-MM-DD timestamps into timezone-aware UTC."""
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return _normalize_utc(raw)
+    text = str(raw).strip()
+    if not text:
+        return None
+    iso_candidate = text[:-1] + "+00:00" if text.endswith("Z") else text
+    try:
+        return _normalize_utc(datetime.fromisoformat(iso_candidate))
+    except ValueError:
+        pass
+    try:
+        return _normalize_utc(parsedate_to_datetime(text))
+    except (TypeError, ValueError):
+        pass
+    m = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", text)
+    if m:
+        try:
+            return datetime.fromisoformat(m.group(1)).replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    return None
+
+
+def _find_jsonld_field(node: Any, key: str) -> Optional[str]:
+    """Recursively locate the first non-empty string value for a JSON-LD date key."""
+    if isinstance(node, dict):
+        val = node.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        for child in node.values():
+            found = _find_jsonld_field(child, key)
+            if found:
+                return found
+    elif isinstance(node, list):
+        for item in node:
+            found = _find_jsonld_field(item, key)
+            if found:
+                return found
+    return None
+
+
+def _extract_jsonld_date(html: str) -> Optional[datetime]:
+    """Extract datePublished (preferred) or dateCreated from JSON-LD scripts."""
+    scripts = re.findall(
+        r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+        html,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    for key in ("datePublished", "dateCreated"):
+        for raw_block in scripts:
+            try:
+                payload = json.loads(raw_block.strip())
+            except Exception:
+                continue
+            dt = _parse_datetime_utc(_find_jsonld_field(payload, key))
+            if dt is not None:
+                return dt
+    return None
+
+
+def _extract_time_tag_date(html: str) -> Optional[datetime]:
+    """Extract the first valid datetime attribute from a <time> element."""
+    for raw_dt in re.findall(r'<time[^>]+datetime=["\']([^"\']+)["\']', html, flags=re.IGNORECASE):
+        dt = _parse_datetime_utc(raw_dt)
+        if dt is not None:
+            return dt
+    return None
+
+
+def extract_published_datetime(
+    html: str,
+    rss_fallback: Optional[datetime] = None,
+) -> Optional[datetime]:
+    """
+    Extract verified UTC publication timestamp in priority order:
+      article:published_time -> JSON-LD datePublished/dateCreated -> <time datetime>
+      -> og:updated_time -> trafilatura metadata -> RSS fallback.
+    """
+    pub_meta = (
+        _extract_meta_content(html, "property", "article:published_time")
+        or _extract_meta_content(html, "name", "article:published_time")
+    )
+    dt = _parse_datetime_utc(pub_meta)
+    if dt is not None:
+        return dt
+
+    for extractor in (_extract_jsonld_date, _extract_time_tag_date):
+        dt = extractor(html)
+        if dt is not None:
+            return dt
+
+    upd_meta = (
+        _extract_meta_content(html, "property", "og:updated_time")
+        or _extract_meta_content(html, "name", "og:updated_time")
+    )
+    dt = _parse_datetime_utc(upd_meta)
+    if dt is not None:
+        return dt
+
+    try:
+        meta = trafilatura.extract_metadata(html)
+        if meta and meta.date:
+            dt = _parse_datetime_utc(meta.date)
+            if dt is not None:
+                return dt
+    except Exception:
+        pass
+
+    return _parse_datetime_utc(rss_fallback)
+
+
+def is_article_fresh(
+    published_dt: Optional[datetime],
+    now_utc: Optional[datetime] = None,
+    max_age_hours: Optional[float] = None,
+) -> bool:
+    """Reject undated, stale (> MAX_ARTICLE_AGE_HOURS), or far-future (> 2h) articles."""
+    if published_dt is None:
+        return False
+    ref = _normalize_utc(now_utc or datetime.now(timezone.utc))
+    pub = _normalize_utc(published_dt)
+    limit = MAX_ARTICLE_AGE_HOURS if max_age_hours is None else max_age_hours
+    if pub > ref + timedelta(hours=MAX_FUTURE_SKEW_HOURS):
+        return False
+    age_hours = (ref - pub).total_seconds() / 3600.0
+    return age_hours <= limit
 
 
 def load_feeds_config(config_path: Path = FEEDS_CONFIG_FILE) -> list[dict]:
@@ -122,8 +338,28 @@ def save_seen_urls(seen: dict[str, str], urls: list[str], path: Path = SEEN_URLS
     path.write_text(json.dumps(seen, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+def _largest_srcset_url(srcset_val: str) -> str:
+    """Pick the highest-resolution URL from an HTML srcset attribute."""
+    best_url = ""
+    best_score = -1.0
+    for entry in srcset_val.split(","):
+        parts = entry.strip().split()
+        if not parts:
+            continue
+        url = parts[0].strip()
+        score = 1.0
+        if len(parts) >= 2:
+            m = re.match(r"^(\d+(?:\.\d+)?)(w|x)$", parts[1].strip().lower())
+            if m:
+                score = float(m.group(1))
+        if score > best_score:
+            best_score = score
+            best_url = url
+    return best_url
+
+
 def _extract_html_images(html: str, base_url: str, max_images: int = 5) -> list[str]:
-    """Extract clean article image URLs (og:image, twitter:image, and <figure>/<article> <img> tags)."""
+    """Extract clean article image URLs (og:image, twitter:image, and <figure>/<article> srcset/img tags)."""
     candidates = []
     meta_patterns = [
         r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
@@ -148,6 +384,10 @@ def _extract_html_images(html: str, base_url: str, max_images: int = 5) -> list[
             block,
             flags=re.IGNORECASE | re.DOTALL,
         )
+        for srcset in re.findall(r'srcset=["\']([^"\']+)["\']', cleaned_block, flags=re.IGNORECASE):
+            largest = _largest_srcset_url(srcset)
+            if largest:
+                candidates.append(urljoin(base_url, largest))
         for m in re.findall(r'<img[^>]+(?:data-src|src)=["\']([^"\']+)["\']', cleaned_block, flags=re.IGNORECASE):
             candidates.append(urljoin(base_url, m.strip()))
 
@@ -235,26 +475,28 @@ def fetch_article_data(url: str) -> tuple[str, Optional[str], list[str], Optiona
             combined = "\n".join(p for p in extra_parts if p).strip()
             if len(combined) > len((text or "").strip()):
                 text = combined
-        pub_dt: Optional[datetime] = None
-        try:
-            meta = trafilatura.extract_metadata(html)
-            if meta and meta.date:
-                pub_dt = datetime.fromisoformat(meta.date[:10]).replace(tzinfo=timezone.utc)
-        except Exception:
-            pass
-        images = _extract_html_images(html, resolved_url)
-        return resolved_url, text, images, pub_dt
+        canonical_url = extract_canonical_url(html, resolved_url)
+        pub_dt = extract_published_datetime(html)
+        images = _extract_html_images(html, canonical_url)
+        return canonical_url, text, images, pub_dt
     except Exception as e:
         logger.debug(f"Could not fetch article {url}: {e}")
         return url, None, [], None
 
 
-def _parse_entry_dt(entry) -> datetime:
+def _parse_entry_dt(entry) -> Optional[datetime]:
+    """Parse an RSS entry's publication/update timestamp to UTC, or None if absent."""
     for attr in ("published_parsed", "updated_parsed"):
         val = getattr(entry, attr, None)
         if val:
             return datetime(*val[:6], tzinfo=timezone.utc)
-    return datetime.now(timezone.utc)
+    for attr in ("published", "updated"):
+        val = getattr(entry, attr, None)
+        if isinstance(val, str):
+            dt = _parse_datetime_utc(val)
+            if dt is not None:
+                return dt
+    return None
 
 
 def _extract_rss_images(entry, raw_summary: str) -> list[str]:
@@ -377,7 +619,7 @@ def _scrape_feed_entries(
         max_items = int(feed_meta.get("max_items", 30))
         for entry in feed.entries[:max_items]:
             published_dt = _parse_entry_dt(entry)
-            if published_dt < cutoff:
+            if published_dt is not None and published_dt < cutoff:
                 continue
 
             title = clean_html_text(entry.get("title", ""))
@@ -407,7 +649,7 @@ def _scrape_feed_entries(
                 "url": url,
                 "summary": summary,
                 "rss_images": _extract_rss_images(entry, raw_summary),
-                "published_at": published_dt.isoformat(),
+                "published_at": published_dt.isoformat() if published_dt is not None else None,
                 "source_name": source_name,
                 "beat": feed_meta.get("beat", "general"),
                 "is_discovery": bool(feed_meta.get("is_discovery", False)),
@@ -423,21 +665,26 @@ def _hydrate_stub(
     stub: dict,
     seen_urls: dict[str, str],
     cutoff: Optional[datetime] = None,
+    now_utc: Optional[datetime] = None,
+    max_age_hours: Optional[float] = None,
 ) -> Optional[dict]:
-    """Fetch full article text & images for a single RSS/HTML stub."""
-    resolved_url, full_text, html_images, meta_dt = fetch_article_data(stub["url"])
-    canon = canonicalize_url(resolved_url)
+    """Fetch full article text & images, resolve canonical URL, and enforce freshness gate."""
+    canonical_url, full_text, html_images, meta_dt = fetch_article_data(stub["url"])
+    canon = canonicalize_url(canonical_url)
     if canon in seen_urls:
         return None
 
-    published_at = stub["published_at"]
-    if published_at is None:
-        if meta_dt and cutoff and meta_dt < cutoff:
-            return None
-        published_at = (meta_dt or datetime.now(timezone.utc)).isoformat()
+    # Prefer structured page timestamp over RSS pubDate so stale wrapped articles are caught
+    rss_dt = _parse_datetime_utc(stub.get("published_at"))
+    verified_dt = meta_dt or rss_dt
+    if not is_article_fresh(verified_dt, now_utc=now_utc, max_age_hours=max_age_hours):
+        logger.debug(f"Freshness gate rejected {canon} (published={verified_dt})")
+        return None
+    if cutoff is not None and verified_dt < cutoff:
+        return None
 
     content = (full_text or stub["summary"] or "").strip()
-    if _is_structural_non_story(stub["title"], resolved_url, f"{stub['summary']} {content}"):
+    if _is_structural_non_story(stub["title"], canonical_url, f"{stub['summary']} {content}"):
         return None
 
     image_urls = []
@@ -449,15 +696,18 @@ def _hydrate_stub(
         if len(image_urls) >= 5:
             break
 
+    source_name = clean_publisher_name(stub.get("source_name", ""), canonical_url)
     return {
         "title": stub["title"],
-        "url": resolved_url,
+        "url": canonical_url,
+        "canonical_url": canonical_url,
         "summary": stub["summary"],
         "content": content,
         "image_url": image_urls[0] if image_urls else None,
         "image_urls": image_urls,
-        "published_at": published_at,
-        "source_name": stub["source_name"],
+        "published_at": verified_dt.isoformat(),
+        "published_at_utc": verified_dt.strftime("%Y-%m-%d"),
+        "source_name": source_name,
         "beat": stub["beat"],
         "is_discovery": stub["is_discovery"],
         "score": None,

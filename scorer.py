@@ -15,8 +15,12 @@ Architecture:
   4. Two-Pass Top-10 Slate Builder: soft pillar floor + max 2 stories per outlet.
 """
 
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 import json
 import logging
+import math
+import os
 import re
 from pathlib import Path
 
@@ -27,6 +31,55 @@ from text_embedder import encode_texts
 logger = logging.getLogger(__name__)
 
 FEEDBACK_FILE = Path("feedback.json")
+RECENT_HISTORY_DAYS = int(os.environ.get("RECENT_HISTORY_DAYS", "7"))
+MMR_W_INTRA = 0.35
+MMR_W_HIST = 0.25
+MMR_W_DESK = 0.10
+MMR_W_SRC = 0.15
+
+EDITORIAL_DESKS = (
+    "lead_event",
+    "earth_science",
+    "frontline_impact",
+    "ecosystems",
+    "accountability_agency",
+)
+
+_DESK_SIGNALS: dict[str, tuple[str, ...]] = {
+    "accountability_agency": (
+        "court", "ruling", "lawsuit", "sued", "tribunal", "verdict", "bill", "passed",
+        "rejected", "regulation", "treaty", "emissions", "grid", "renewable", "solar",
+        "wind", "battery", "energy", "transition", "policy", "subsidy", "tax", "fine",
+        "polluter", "restoration", "conservation", "protest", "strike", "divest",
+    ),
+    "ecosystems": (
+        "forest", "rainforest", "coral", "reef", "species", "wildlife", "biodiversity",
+        "wetland", "peatland", "river", "lake", "ocean", "marine", "fishery", "krill",
+        "mangrove", "habitat", "deforestation", "ecosystem", "algal", "soil",
+    ),
+    "frontline_impact": (
+        "indigenous", "community", "communities", "displaced", "evacuated", "migration",
+        "refugee", "heatwave", "health", "hospital", "farmer", "farmers", "crop", "food",
+        "water shortage", "toxic", "pollution", "residents", "workers", "village", "coastal",
+    ),
+    "earth_science": (
+        "study", "journal", "nature", "science", "pnas", "ipcc", "report", "satellite",
+        "model", "modeling", "anomaly", "glacier", "permafrost", "ice sheet", "sea ice",
+        "methane", "carbon", "temperature", "warming", "circulation", "tipping point",
+    ),
+    "lead_event": (
+        "storm", "hurricane", "cyclone", "typhoon", "flood", "flooding", "wildfire",
+        "drought", "landslide", "record", "emergency", "breaking", "surpass", "surge",
+        "struck", "deluge", "downpour", "collapse", "spill", "blackout", "el nino", "el niño",
+    ),
+}
+
+_SIM_STOPWORDS = frozenset({
+    "the", "and", "for", "that", "this", "with", "from", "are", "was", "were",
+    "have", "has", "had", "not", "but", "into", "over", "after", "under", "more",
+    "new", "says", "said", "its", "their", "they", "will", "about", "than", "also",
+    "been", "could", "would", "across", "amid", "near", "during", "between",
+})
 
 PILLAR_LABELS = {
     "p1_frontline": "Frontline & Global South",
@@ -471,6 +524,7 @@ def score_all(articles: list[dict], api_key: str = "") -> list[dict]:
         article["pillar_label"] = PILLAR_LABELS[best_pillar]
         article["scale_mode"] = best_scale
         article["lead_summary"] = _build_lead_summary(article)
+        article["editorial_desk"] = infer_editorial_desk(article)
         article["bandit_features"] = features
         article["score_breakdown"] = {
             "core_merit": core_merit,
@@ -497,65 +551,261 @@ def score_all(articles: list[dict], api_key: str = "") -> list[dict]:
     return articles
 
 
+# ─────────────────────────────────────────────
+#  Offline Similarity, History & Soft Desks (MMR)
+# ─────────────────────────────────────────────
+
+def _candidate_text(article: dict) -> str:
+    title = (article.get("title") or "").strip()
+    lead = (article.get("lead_summary") or article.get("summary") or article.get("content") or "").strip()
+    return f"{title} {lead[:400]}".strip()
+
+
+def _tokenize_for_similarity(text: str) -> Counter[str]:
+    tokens = [
+        tok for tok in re.findall(r"[a-z0-9]{3,}", (text or "").lower())
+        if tok not in _SIM_STOPWORDS
+    ]
+    counts: Counter[str] = Counter(tokens)
+    for i in range(len(tokens) - 1):
+        counts[f"{tokens[i]}_{tokens[i + 1]}"] += 1
+    return counts
+
+
+def compute_tfidf_vectors(texts: list[str]) -> list[dict[str, float]]:
+    """Build lightweight L2-normalized offline TF-IDF vectors (unigrams + bigrams)."""
+    if not texts:
+        return []
+    term_counts = [_tokenize_for_similarity(t) for t in texts]
+    doc_freq: Counter[str] = Counter()
+    for tc in term_counts:
+        doc_freq.update(tc.keys())
+
+    n_docs = len(texts)
+    vectors: list[dict[str, float]] = []
+    for tc in term_counts:
+        if not tc:
+            vectors.append({})
+            continue
+        weights = {
+            term: (1.0 + math.log(freq)) * (math.log((1.0 + n_docs) / (1.0 + doc_freq[term])) + 1.0)
+            for term, freq in tc.items()
+        }
+        norm = math.sqrt(sum(v * v for v in weights.values())) or 1.0
+        vectors.append({term: v / norm for term, v in weights.items()})
+    return vectors
+
+
+def cosine_sim_sparse(vec_a: dict[str, float], vec_b: dict[str, float]) -> float:
+    """Compute cosine similarity between two L2-normalized sparse vectors."""
+    if not vec_a or not vec_b:
+        return 0.0
+    small, large = (vec_a, vec_b) if len(vec_a) <= len(vec_b) else (vec_b, vec_a)
+    sim = sum(val * large.get(term, 0.0) for term, val in small.items())
+    return _clamp(sim, 0.0, 1.0)
+
+
+def infer_editorial_desk(article: dict) -> str:
+    """Softly classify an article into one of 5 broad editorial desks offline."""
+    text = f"{article.get('title', '')} {article.get('lead_summary') or article.get('summary') or ''} {article.get('beat', '')}".lower()
+    pillar = article.get("pillar", "")
+    scale_mode = article.get("scale_mode", "")
+
+    scores = {desk: 0.0 for desk in EDITORIAL_DESKS}
+    if pillar == "p1_frontline":
+        scores["frontline_impact"] += 1.5
+    elif pillar == "p2_earth_science":
+        scores["earth_science"] += 1.5
+    elif pillar in ("p3_accountability", "p4_systemic_shifts"):
+        scores["accountability_agency"] += 1.5
+
+    if scale_mode == "acute_mass_toll":
+        scores["lead_event"] += 1.0
+    elif scale_mode == "structural_precedent":
+        scores["accountability_agency"] += 0.8
+
+    for desk, cues in _DESK_SIGNALS.items():
+        hits = sum(1 for cue in cues if cue in text)
+        scores[desk] += float(hits)
+
+    best_desk = max(EDITORIAL_DESKS, key=lambda d: scores[d])
+    if scores[best_desk] <= 0.0:
+        return "lead_event"
+    return best_desk
+
+
+def _parse_history_ts(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def load_recent_history(
+    days: int | None = None,
+    feedback_path: Path = FEEDBACK_FILE,
+    now_utc: datetime | None = None,
+) -> list[dict]:
+    """Load approved/published stories from the last N days for cross-day MMR penalty."""
+    if not feedback_path.exists():
+        return []
+    window_days = RECENT_HISTORY_DAYS if days is None else days
+    ref = now_utc or datetime.now(timezone.utc)
+    cutoff = ref - timedelta(days=max(0, window_days))
+    try:
+        data = json.loads(feedback_path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+
+    history: list[dict] = []
+    seen_titles: set[str] = set()
+    for item in data.get("feedback") or []:
+        if not (item.get("decision") == "y" or item.get("approved")):
+            continue
+        ts = _parse_history_ts(item.get("reviewed_at"))
+        if ts is not None and ts < cutoff:
+            continue
+        title = (item.get("title") or "").strip()
+        if title and title.lower() not in seen_titles:
+            seen_titles.add(title.lower())
+            history.append({"title": title, "lead_summary": item.get("lead_summary", "")})
+
+    for sess in data.get("approved_sessions") or []:
+        ts = _parse_history_ts(sess.get("session_at"))
+        if ts is not None and ts < cutoff:
+            continue
+        for title in sess.get("approved") or []:
+            t = str(title).strip()
+            if t and t.lower() not in seen_titles:
+                seen_titles.add(t.lower())
+                history.append({"title": t, "lead_summary": ""})
+    return history
+
+
+def _is_eligible_for_slate(
+    art: dict,
+    selected_urls: set[str],
+    outlet_counts: dict[str, int],
+    min_core_merit: float,
+    min_eco: float,
+    outlet_cap: int,
+) -> bool:
+    url = art.get("url", "")
+    src = art.get("source_name", "Unknown")
+    bd = art.get("score_breakdown") or {}
+    if bd.get("core_merit", 0) < min_core_merit:
+        return False
+    if bd.get("eco_grounding", 0.0) < min_eco:
+        return False
+    return url not in selected_urls and outlet_counts.get(src, 0) < outlet_cap
+
+
+def _mmr_effective_score(
+    base_score: float,
+    cand_vec: dict[str, float],
+    selected_vecs: list[dict[str, float]],
+    hist_vecs: list[dict[str, float]],
+    desk: str,
+    selected_desks: set[str],
+    src_count: int,
+    w_intra: float,
+    w_hist: float,
+    w_desk: float,
+    w_src: float,
+) -> float:
+    max_hist = max((cosine_sim_sparse(cand_vec, hv) for hv in hist_vecs), default=0.0)
+    if not selected_vecs:
+        return base_score - w_hist * max_hist
+    max_intra = max((cosine_sim_sparse(cand_vec, sv) for sv in selected_vecs), default=0.0)
+    desk_bonus = 1.0 if desk not in selected_desks else 0.0
+    return (
+        base_score
+        - w_intra * max_intra
+        - w_hist * max_hist
+        + w_desk * desk_bonus
+        - w_src * float(src_count)
+    )
+
+
 def select_top_slate(
     articles: list[dict],
     top_n: int = 10,
     min_pillar_floor: int = 38,
     max_per_outlet: int = 2,
+    recent_history: list[dict] | None = None,
+    w_intra: float = MMR_W_INTRA,
+    w_hist: float = MMR_W_HIST,
+    w_desk: float = MMR_W_DESK,
+    w_src: float = MMR_W_SRC,
 ) -> list[dict]:
     """
-    Two-Pass Slate Builder:
-      Pass 1 (Soft Coverage Floor): Take the #1 story from each of the 4 Pillars
-        only if score >= min_pillar_floor (never forces weak stories in).
-      Pass 2 (Pure Merit Fill): Fill remaining slots up to top_n by highest score,
-        enforcing max_per_outlet per source.
+    Iterative greedy Maximal Marginal Relevance (MMR) shortlist builder.
+    Balances base editorial quality against intra-episode topic repetition,
+    recent 7-day history repeats, soft desk diversity, and outlet clustering.
     """
     if not articles:
         return []
+    _ = min_pillar_floor  # retained for signature compatibility
+
+    history = load_recent_history() if recent_history is None else recent_history
+    all_texts = [_candidate_text(a) for a in articles] + [_candidate_text(h) for h in history]
+    all_vecs = compute_tfidf_vectors(all_texts)
+    cand_vecs = all_vecs[: len(articles)]
+    hist_vecs = all_vecs[len(articles) :]
+
+    for art in articles:
+        if not art.get("editorial_desk"):
+            art["editorial_desk"] = infer_editorial_desk(art)
 
     selected: list[dict] = []
+    selected_vecs: list[dict[str, float]] = []
     selected_urls: set[str] = set()
+    selected_desks: set[str] = set()
     outlet_counts: dict[str, int] = {}
 
-    def _can_pick(art: dict, min_core_merit: float = 18.0, min_eco: float = 0.0, outlet_cap: int = max_per_outlet) -> bool:
-        url = art.get("url", "")
-        src = art.get("source_name", "Unknown")
-        bd = art.get("score_breakdown") or {}
-        if bd.get("core_merit", 0) < min_core_merit:
-            return False
-        if bd.get("eco_grounding", 0.0) < min_eco:
-            return False
-        return url not in selected_urls and outlet_counts.get(src, 0) < outlet_cap
-
-    def _pick(art: dict) -> None:
-        selected.append(art)
-        selected_urls.add(art.get("url", ""))
-        src = art.get("source_name", "Unknown")
-        outlet_counts[src] = outlet_counts.get(src, 0) + 1
-
-    # Pass 1: Soft 1-per-pillar coverage floor
-    for p_key in PILLAR_ANCHORS:
-        if len(selected) >= top_n:
-            break
-        for art in articles:
-            if art.get("pillar") == p_key and art.get("score", 0) >= min_pillar_floor and _can_pick(art):
-                _pick(art)
+    passes = (
+        (18.0, 0.0, max_per_outlet),
+        (12.0, 0.25, max_per_outlet + 1),  # thin-day fallback
+    )
+    for min_core_merit, min_eco, outlet_cap in passes:
+        while len(selected) < top_n:
+            best_idx: int | None = None
+            best_eff = float("-inf")
+            for idx, art in enumerate(articles):
+                if not _is_eligible_for_slate(art, selected_urls, outlet_counts, min_core_merit, min_eco, outlet_cap):
+                    continue
+                base_score = _clamp(float(art.get("score", 0)) / 100.0, 0.0, 1.0)
+                src = art.get("source_name", "Unknown")
+                eff = _mmr_effective_score(
+                    base_score=base_score,
+                    cand_vec=cand_vecs[idx],
+                    selected_vecs=selected_vecs,
+                    hist_vecs=hist_vecs,
+                    desk=art.get("editorial_desk", "lead_event"),
+                    selected_desks=selected_desks,
+                    src_count=outlet_counts.get(src, 0),
+                    w_intra=w_intra,
+                    w_hist=w_hist,
+                    w_desk=w_desk,
+                    w_src=w_src,
+                )
+                if eff > best_eff:
+                    best_eff = eff
+                    best_idx = idx
+            if best_idx is None:
                 break
+            picked = articles[best_idx]
+            selected.append(picked)
+            selected_vecs.append(cand_vecs[best_idx])
+            selected_urls.add(picked.get("url", ""))
+            selected_desks.add(picked.get("editorial_desk", "lead_event"))
+            src = picked.get("source_name", "Unknown")
+            outlet_counts[src] = outlet_counts.get(src, 0) + 1
 
-    # Pass 2: Pure merit fill up to top_n
-    for art in articles:
-        if len(selected) >= top_n:
-            break
-        if _can_pick(art):
-            _pick(art)
-
-    # Pass 3 (Thin-day fallback): Relax core_merit to 12.0 ONLY with strong eco_grounding >= 0.25
-    if len(selected) < top_n:
-        for art in articles:
-            if len(selected) >= top_n:
-                break
-            if _can_pick(art, min_core_merit=12.0, min_eco=0.25, outlet_cap=max_per_outlet + 1):
-                _pick(art)
-
-    selected.sort(key=lambda a: a.get("score", 0), reverse=True)
     return selected

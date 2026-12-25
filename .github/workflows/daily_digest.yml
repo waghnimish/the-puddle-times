@@ -28,6 +28,7 @@ jobs:
     env:
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+      COVERR_API_KEY: ${{ secrets.COVERR_API_KEY }}
       R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
       R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
       R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -52,11 +53,11 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Cache HuggingFace ML models (MiniLM + CLIP)
+      - name: Cache HuggingFace ML models (MiniLM + SigLIP 2)
         uses: actions/cache@v4
         with:
           path: ~/.cache/huggingface
-          key: hf-models-minilm-clip-v1
+          key: hf-models-minilm-siglip2-v1
           restore-keys: |
             hf-models-
 

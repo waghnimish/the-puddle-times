@@ -344,10 +344,14 @@ def run_gate1() -> None:
     note = input(_color("  Optional session note (Enter to skip): ", "dim")).strip()
 
     approved_this_session = []
+    for idx in picked_indices:
+        art = dict(candidates[idx - 1])
+        art["gate1_index"] = idx
+        approved_this_session.append(art)
+
     for idx, art in enumerate(candidates, 1):
         if idx in picked_indices:
             decision = "y"
-            approved_this_session.append(art)
             item_note = note
         elif idx in bad_fits:
             decision = "x"

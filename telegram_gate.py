@@ -185,14 +185,17 @@ def format_gate1_slate(candidates: list[dict], n_decisions: int, bad_fits: dict[
     ]
     for idx, art in enumerate(candidates, 1):
         flag = " [BAD FIT]" if idx in bad_fits else ""
+        desk = str(art.get("editorial_desk") or "").strip()
+        desk_str = f" · [{desk}]" if desk else ""
         lines.append(
             f"{idx}. [{art.get('score', 0)}/100]{flag} {art.get('title', '')}\n"
-            f"   {art.get('source_name', 'Unknown')} · {art.get('pillar_label', '')}"
+            f"   {art.get('source_name', 'Unknown')} · {art.get('pillar_label', '')}{desk_str}"
         )
     lines.extend([
         "",
         "Reply with:",
-        "• 1 3 5 6 8 — pick up to 5 stories",
+        "• ok — approve top 5 as ranked",
+        "• 1 3 5 6 8 — pick up to 5 stories (custom order preserved)",
         "• v 6 — inspect story #6 details",
         "• x 4 9: reason — flag bad fit (-1.0 RL)",
         "• q — cancel run",
@@ -200,9 +203,37 @@ def format_gate1_slate(candidates: list[dict], n_decisions: int, bad_fits: dict[
     return "\n".join(lines)
 
 
+def format_gate2_preview(script_text: str, meta: dict | None = None) -> str:
+    """Format Gate 2 Telegram preview with hook-first YouTube title and source_quote blockquotes."""
+    text = script_text
+    title_line = ""
+    if meta:
+        from publish import format_youtube_title
+        yt_title = format_youtube_title(meta)
+        title_line = f"Title: {yt_title}\n\n"
+    if meta and isinstance(meta.get("stories"), list):
+        for st in meta["stories"]:
+            idx = st.get("index")
+            quote = re.sub(r"\s+", " ", str(st.get("source_quote") or "")).strip()
+            if not idx or not quote:
+                continue
+            pat = re.compile(
+                rf"(^##\s+\[[^\]]+\]\s+Story\s+{idx}:[^\n]*\n\*Source:[^\n]*\*\n)(?!>\s*📄)",
+                re.MULTILINE,
+            )
+            text = pat.sub(rf'\g<1>> 📄 "{quote}"\n', text, count=1)
+    return (
+        f"📝 GATE 2 — Script Review\n\n{title_line}{text}\n\n"
+        "Reply with:\n• ok — approve & render audio/video\n"
+        "• edit N: <new narration> — replace Story N text\n"
+        "• broll N: q1, q2, q3 — replace & re-fetch Story N visuals (0 tokens)\n"
+        "• regen — regenerate script\n• q — cancel run"
+    )
+
+
 def patch_script_story(script_text: str, story_num: int, new_body: str) -> tuple[str, bool]:
     pattern = re.compile(
-        rf"(^##\s+\[[^\]]+\]\s+Story\s+{story_num}:[^\n]*\n\*Source:[^\n]*\*\n\n)(.+?)(\n\n(?=##\s+\[|---)|\Z)",
+        rf"(^##\s+\[[^\]]+\]\s+Story\s+{story_num}:[^\n]*\n\*Source:[^\n]*\*(?:\n>[^\n]*)?\n\n)(.+?)(\n\n(?=##\s+\[|---)|\Z)",
         re.MULTILINE | re.DOTALL,
     )
     if not pattern.search(script_text):
@@ -262,9 +293,15 @@ def run_gate1_telegram(token: str, chat_id: str, timeout_minutes: int) -> None:
                 send_text(token, chat_id, "Usage: x <num1> [num2]: optional reason")
             continue
 
+        if low == "ok":
+            picked_indices = list(range(1, min(5, len(candidates)) + 1))
+            for n in picked_indices:
+                bad_fits.pop(n, None)
+            break
+
         nums = _parse_indices(raw, len(candidates))
         if nums is None or len(nums) > 5:
-            send_text(token, chat_id, "Reply with 1–5 story numbers (e.g. `1 3 5 6 8`), `v N`, `x N: reason`, or `q`.")
+            send_text(token, chat_id, "Reply with `ok`, 1–5 story numbers (e.g. `1 3 5 6 8`), `v N`, `x N: reason`, or `q`.")
             continue
 
         for n in nums:
@@ -273,10 +310,14 @@ def run_gate1_telegram(token: str, chat_id: str, timeout_minutes: int) -> None:
         break
 
     approved = []
+    for idx in picked_indices:
+        art = dict(candidates[idx - 1])
+        art["gate1_index"] = idx
+        approved.append(art)
+
     for idx, art in enumerate(candidates, 1):
         if idx in picked_indices:
             decision = "y"
-            approved.append(art)
         elif idx in bad_fits:
             decision = "x"
         else:
@@ -298,13 +339,14 @@ def run_gate2_telegram(token: str, chat_id: str, timeout_minutes: int) -> None:
         raise FileNotFoundError("script.md not found.")
 
     offset = disable_webhook_for_polling(token)
-    prompt = (
-        f"📝 GATE 2 — Script Review\n\n{SCRIPT_FILE.read_text(encoding='utf-8')}\n\n"
-        "Reply with:\n• ok — approve & render audio/video\n"
-        "• edit N: <new narration> — replace Story N text\n"
-        "• broll N: q1, q2, q3 — replace & re-fetch Story N visuals (0 tokens)\n"
-        "• regen — regenerate script\n• q — cancel run"
-    )
+    meta = None
+    meta_path = SCRIPT_FILE.with_name("script_meta.json")
+    if meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = None
+    prompt = format_gate2_preview(SCRIPT_FILE.read_text(encoding="utf-8"), meta=meta)
     send_text(token, chat_id, prompt)
 
     while True:

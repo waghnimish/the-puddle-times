@@ -49,10 +49,13 @@ class TestStage4Formatting(unittest.TestCase):
             with patch("publish.probe_video_duration", return_value=114.31):
                 info = publish.build_metadata(meta_path=meta_path, video_path=video_path)
 
-        self.assertTrue(info["title"].endswith(" #Shorts"))
-        self.assertLessEqual(len(info["title"]), 72)
+        self.assertNotIn("#Shorts", info["title"])
+        self.assertNotIn("The Puddle Times", info["title"])
+        self.assertLessEqual(len(info["title"]), 70)
+        self.assertIn(" | ", info["title"])
 
         desc = info["description"]
+        self.assertIn("0:00 Intro", desc)
         self.assertIn("https://www.npr.org/2026/12/08/arctic-report", desc)
         self.assertNotIn("utm_source", desc)
         self.assertIn("228 Gt", desc)

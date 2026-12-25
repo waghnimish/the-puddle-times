@@ -41,6 +41,7 @@ AUDIO_DIR = Path("assets/audio")
 TTS_MODEL = "gemini-3.8-flash-tts"
 TTS_VOICE = "Nika"
 TTS_MIN_INTERVAL_SEC = float(os.environ.get("TTS_MIN_INTERVAL_SEC", "21.0"))
+STORY_BOUNDARY_PAUSE_MS = int(os.environ.get("STORY_BOUNDARY_PAUSE_MS", "400"))
 RATE_LIMIT_DELAY = TTS_MIN_INTERVAL_SEC  # Backward-compatible alias
 MAX_TTS_ATTEMPTS = 6
 BACKOFF_SCHEDULE_SEC = (25.0, 45.0, 65.0)
@@ -198,6 +199,8 @@ def parse_script_stories(script_path: Path) -> list[dict]:
                 continue
             if line.startswith("*") and line.endswith("*"):
                 continue  # Skip *Source: ...* or *Visual B-Roll...* italics
+            if line.startswith(">") and "📄" in line:
+                continue  # Skip Gate 2 source_quote verification blockquote
             line = re.sub(r"^>\s*", "", line)
             line = re.sub(r"^\*\*VO:\*\*\s*", "", line)
             line = re.sub(r"^VO:\s*", "", line)
@@ -272,12 +275,34 @@ def capture_script_feedback(final_stories: list[dict], max_keep: int = 8) -> int
     return added
 
 
-def raw_pcm_to_wav(pcm_data: bytes, wav_path: Path, sample_rate: int = 24000):
+def append_boundary_pause_bytes(
+    pcm_data: bytes,
+    sample_rate: int = 24000,
+    pause_ms: int | None = None,
+    sample_width: int = 2,
+    channels: int = 1,
+) -> bytes:
+    """Append silent room-tone PCM frames (~350-500 ms) so cadence resets between stories."""
+    ms = STORY_BOUNDARY_PAUSE_MS if pause_ms is None else max(0, int(pause_ms))
+    if ms <= 0:
+        return pcm_data
+    n_frames = int(round(sample_rate * (ms / 1000.0)))
+    silence = b"\x00" * (n_frames * sample_width * channels)
+    return pcm_data + silence
+
+
+def raw_pcm_to_wav(
+    pcm_data: bytes,
+    wav_path: Path,
+    sample_rate: int = 24000,
+    pause_ms: int | None = None,
+):
+    padded = append_boundary_pause_bytes(pcm_data, sample_rate=sample_rate, pause_ms=pause_ms)
     with wave.open(str(wav_path), "wb") as wav:
         wav.setnchannels(1)
         wav.setsampwidth(2)
         wav.setframerate(sample_rate)
-        wav.writeframes(pcm_data)
+        wav.writeframes(padded)
 
 
 def generate_audio():
